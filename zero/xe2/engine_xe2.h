@@ -34,8 +34,17 @@
     static const int e = getenv("ARC_140T_MIN") ? atoi(getenv("ARC_140T_MIN")) : 0;
     return e > 0 ? e : res ? kP140MinRes : kP140Min;
   }
+  // (Q8_0 matrices too on Alchemist since 2026-12-13, where H8 takes them (h8_ok), as the B-series' H8 does: the 9B's
+  //  and 4B's UD-Q4_K_XL have their DeltaNet output in Q8_0, which stayed on the DP4a GEMM. An A770 (lact-lab, #125)
+  //  with ARC_H8=1, which lets H8 take it: the 9B's gemm_ssm_out 83.1 -> 24.6 ms, pp4096 5,163 -> 5,539 tok/s, pp32768
+  //  3,988 -> 4,312. The 140T / 130T keep the DP4a GEMM for it until one measures that; ARC_XMX_TRY: the tests)
+  bool p140_q8(const GpuWeight& w) const {
+    static const bool test = getenv("ARC_XMX_TRY") != nullptr;
+    return w.gemm_qtype == (int)GGML_Q8_0 && (!zrt::integrated() || test) && h8_ok(w);
+  }
   bool p140_take(const GpuWeight& w, int Mp) const {
-    return p140_ && (!w.wq || p140_res_) && w.gemm_qtype >= 100 && w.gemm_qtype <= 103 && Mp >= p140_min(p140_res_) && Mp % 32 == 0 && w.N % 32 == 0;
+    return p140_ && (!w.wq || p140_res_) && ((w.gemm_qtype >= 100 && w.gemm_qtype <= 103) || p140_q8(w)) &&
+           Mp >= p140_min(p140_res_) && Mp % 32 == 0 && w.N % 32 == 0;
   }
   // ---- Inkling 2 on Alchemist (discrete, 8-lane XMX: A770 / A750 / A580), 2026-12-02: ARC_INK_ATTN_PP, ARC_INK_ATTN_DEC,
   // ARC_INK_DOWN_TILE, ARC_INK_CTRL_TILE, ARC_MOE_GU2 and ARC_INK_MOE_GEMM on by default, each as its =1 (#117: two A770s,
