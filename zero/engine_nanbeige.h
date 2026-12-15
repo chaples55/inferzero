@@ -6,6 +6,7 @@
 // A part of class Engine (zero/engine.h), included inside the class body, not a header of its own.
 
   cl_kernel k_rmsnorm_inplace_ = nullptr;
+  cl_kernel k_nb_prep_ = nullptr, k_nb_fa_g_ = nullptr, k_nb_fa_gc_ = nullptr, k_nb_fa_gh_ = nullptr;
 
   static bool nb_q2_wanted() {
     static const bool on = getenv("ARC_NB_Q2") && atoi(getenv("ARC_NB_Q2")) != 0;
@@ -129,9 +130,11 @@
       linear("gemm_k", W.wk, Mp, big_, ldq, nh * hd, false, a_in);
       linear("gemm_v", W.wv, Mp, big_, ldq, (nh + nkv) * hd, false, a_in);
     }
-    const std::string kdef = kf16_ ? " -DK_F16" : "";
-    cl_kernel kp = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=" + std::to_string(hd) + sb_opt(hd) +
+    if (!k_nb_prep_) {
+      const std::string kdef = kf16_ ? " -DK_F16" : "";
+      k_nb_prep_ = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=" + std::to_string(hd) + sb_opt(hd) +
                                      " -DRT_TABLE -DNO_QKNORM -DROPE_NORM" + kdef, "attn_prep_g");
+    }
     auto prep = [&](int r0, int Tq, int p0) {
       float eps = hp.eps, base = hp.rope_base, qscale = 1.0f / std::sqrt((float)hd);
       int pp = p0, hv = 2, uff = 0, cap = ctx, nn = nh, nk = nkv, ld = ldq, TT = Tq, f16 = 3;
@@ -139,42 +142,48 @@
       pos = p0;
       cl_mem rt = rope_table(1, hd, base, nullptr, Tq);
       pos = saved;
-      set_args(kp, 0, from(big_, (size_t)r0 * ldq * 4), ld, nn, nk, hv, W.attn_norm, W.attn_norm, TT, pp, eps, base,
-               W.attn_norm, uff, qscale, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, rt);
-      set_args(kp, 22, f16, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc);
+      set_args(k_nb_prep_, 0, from(big_, (size_t)r0 * ldq * 4), ld, nn, nk, hv, W.attn_norm, W.attn_norm, TT, pp, eps,
+               base, W.attn_norm, uff, qscale, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, rt);
+      set_args(k_nb_prep_, 22, f16, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc);
       size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)Tq}, lws[2] = {16, 1};
-      run("attn_prep", kp, 2, gws, lws);
+      run("attn_prep", k_nb_prep_, 2, gws, lws);
     };
     auto fa = [&](int r0, int n, int p0) {
       int cp = ctx, nn = nh, nk = nkv, pp = p0, MM = n, w = 0, nlo = -1, nhi = -1;
       if (n <= 8) {
         const int gq = gq_div(hpg, 4);
-        const std::string fd = "-cl-intel-256-GRF-per-thread -DFA_G -DFA_SPLIT -DHD=" + std::to_string(hd) + " -DGQ=" +
-                               std::to_string(gq) + kdef;
-        cl_kernel k = kernel("ops", fd, "attn_fa_g");
+        if (!k_nb_fa_g_) {
+          const std::string kdef = kf16_ ? " -DK_F16" : "";
+          const std::string fd = "-cl-intel-256-GRF-per-thread -DFA_G -DFA_SPLIT -DHD=" + std::to_string(hd) +
+                                 " -DGQ=" + std::to_string(gq) + kdef;
+          k_nb_fa_g_ = kernel("ops", fd, "attn_fa_g");
+          k_nb_fa_gc_ = kernel("ops", fd, "attn_fa_gc");
+        }
         const int nb = (p0 + n - 1) / 16 + 1;
         int ns = std::min(64, (nb + 7) / 8);
         if (!fa_part_) fa_part_ = buf((size_t)8 * hp.n_head * 64 * (hp.head_dim + 2) * 4);
-        set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM,
+        set_args(k_nb_fa_g_, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM,
                  from(o_, (size_t)r0 * nh * hd * 4), w, nlo, nhi, ns, fa_part_);
         size_t gws[3] = {16, (size_t)(nh / gq), (size_t)n * ns}, lws[3] = {16, 1, 1};
         launch_flops(attn_f_bytes(nkv, hd, p0 + n, n, nh), attn_ops(nh, hd, p0, n, 0));
-        run("attention", k, 3, gws, lws);
-        cl_kernel kc2 = kernel("ops", fd, "attn_fa_gc");
-        set_args(kc2, 0, fa_part_, nn, pp, MM, from(o_, (size_t)r0 * nh * hd * 4), w, nlo, nhi);
+        run("attention", k_nb_fa_g_, 3, gws, lws);
+        set_args(k_nb_fa_gc_, 0, fa_part_, nn, pp, MM, from(o_, (size_t)r0 * nh * hd * 4), w, nlo, nhi);
         size_t g2[3] = {(size_t)hd, (size_t)nh, (size_t)n};
-        run("attention", kc2, 3, g2, nullptr);
+        run("attention", k_nb_fa_gc_, 3, g2, nullptr);
         return;
       }
       const int fs = 2, gr = std::clamp(64 / (hpg * (hd / fs / 16)), 1, 4), kb = hpg * gr <= 8 ? 2 : 1;
-      cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DFA_GH" + kdef + " -DHD=" + std::to_string(hd) +
-                                      " -DHPG=" + std::to_string(hpg) + " -DFS=" + std::to_string(fs) + " -DGR=" +
-                                      std::to_string(gr) + " -DKB=" + std::to_string(kb), "attn_fa_gh");
-      set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM,
+      if (!k_nb_fa_gh_) {
+        const std::string kdef = kf16_ ? " -DK_F16" : "";
+        k_nb_fa_gh_ = kernel("ops", "-cl-intel-256-GRF-per-thread -DFA_GH" + kdef + " -DHD=" + std::to_string(hd) +
+                                        " -DHPG=" + std::to_string(hpg) + " -DFS=" + std::to_string(fs) + " -DGR=" +
+                                        std::to_string(gr) + " -DKB=" + std::to_string(kb), "attn_fa_gh");
+      }
+      set_args(k_nb_fa_gh_, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM,
                from(o_, (size_t)r0 * nh * hd * 4), w, nlo, nhi);
       size_t gws[3] = {(size_t)16 * fs, (size_t)nkv, (size_t)(n + gr - 1) / gr}, lws[3] = {(size_t)16 * fs, 1, 1};
       launch_flops(attn_f_bytes(nkv, hd, p0 + n, n, nh), attn_ops(nh, hd, p0, n, 0));
-      run("attention", k, 3, gws, lws);
+      run("attention", k_nb_fa_gh_, 3, gws, lws);
     };
     if (!batch_.empty()) {
       for (const BatchSeq& q : batch_) {
