@@ -715,7 +715,6 @@ class Tokenizer {
       }
     };
     std::priority_queue<Bigram> pq;
-    std::unordered_map<std::string, std::pair<int, int>> rev_merge;
     auto try_add = [&](int l, int r) {
       if (l < 0 || r < 0) return;
       const size_t sz = syms[l].n + syms[r].n;
@@ -725,7 +724,6 @@ class Tokenizer {
       const int id = it->second;
       const float sc = id < (int)scores_.size() ? scores_[id] : 0.0f;
       pq.push({l, r, sc, sz});
-      rev_merge[text] = {l, r};
     };
     for (int i = 1; i < (int)syms.size(); ++i) try_add(i - 1, i);
     while (!pq.empty()) {
@@ -742,26 +740,16 @@ class Tokenizer {
       try_add(b.left, ls.next);
     }
     for (int i = 0; i >= 0; i = syms[i].next) {
-      std::vector<const Sym*> todo = {&syms[i]};
-      while (!todo.empty()) {
-        const Sym* cur = todo.back();
-        todo.pop_back();
-        const std::string text(t.data() + cur->off, cur->n);
-        auto it = token_id_.find(text);
-        if (it != token_id_.end()) {
-          out.push_back(it->second);
-          continue;
-        }
-        auto rm = rev_merge.find(text);
-        if (rm != rev_merge.end()) {
-          todo.push_back(&syms[rm->second.second]);
-          todo.push_back(&syms[rm->second.first]);
-          continue;
-        }
-        for (size_t j = 0; j < cur->n; ++j) {
-          const int bid = byte_tok_[(unsigned char)t[cur->off + j]];
-          if (bid >= 0) out.push_back(bid);
-        }
+      const Sym& cur = syms[i];
+      const std::string text(t.data() + cur.off, cur.n);
+      auto it = token_id_.find(text);
+      if (it != token_id_.end()) {
+        out.push_back(it->second);
+        continue;
+      }
+      for (size_t j = 0; j < cur.n; ++j) {
+        const int bid = byte_tok_[(unsigned char)t[cur.off + j]];
+        if (bid >= 0) out.push_back(bid);
       }
     }
   }
