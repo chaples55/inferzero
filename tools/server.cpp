@@ -22,6 +22,7 @@
 #include "../src/chat.h"
 #include "../src/chat_gemma4.h"
 #include "../src/chat_inkling.h"  // (Inkling 2)
+#include "../src/chat_spark.h"    // (Spark-X2.5 / 2.6)
 #include "../src/chat_jinja.h"
 #include "../src/image.h"
 #include "../src/audio.h"
@@ -303,7 +304,8 @@ class Server {
     // (Qwen4: its own template, src/chat.h render_qwen4; reasoning kept in earlier turns by default, preserve_thinking
     //  false drops it)
     q4_ = e.hp.qwen4;
-    q38_ = !q4_ && g.get_str("tokenizer.chat_template").find("reasoning_effort") != std::string::npos;
+    spark_ = e.hp.spark;
+    q38_ = !q4_ && !spark_ && g.get_str("tokenizer.chat_template").find("reasoning_effort") != std::string::npos;
     can_preserve_ = q4_ || (!q38_ && g.get_str("tokenizer.chat_template").find("preserve_thinking") != std::string::npos);
     defaults_.temperature = (float)g.get_float("general.sampling.temp", 1.0);
     defaults_.top_p = (float)g.get_float("general.sampling.top_p", 0.95);
@@ -331,6 +333,13 @@ class Server {
       const int tid = tok_.token("<|content_model_end_sampling|>");
       if (tid >= 0) stop_ids_.push_back(tid);
       think_close_ = "<|content_text|>";  // (the answer has begun: a text message)
+    } else if (spark_) {
+      jinja_ = std::make_unique<JinjaChat>(g.get_str("tokenizer.chat_template"), "<｜start▁of▁sentence｜>",
+                                           "<｜end▁of▁sentence｜>");
+      im_start_ = tok_.token("<｜start▁of▁sentence｜>");
+      const int tid = tok_.token("<｜end▁of▁sentence｜>");
+      if (tid >= 0) stop_ids_.push_back(tid);
+      think_close_ = "</think>";
     } else {
       im_start_ = tok_.token("<|im_start|>");
       for (const char* s : {"<|im_end|>", "<|endoftext|>"}) {
@@ -552,7 +561,7 @@ class Server {
   Engine& eng_;
   Tokenizer& tok_;
   std::string model_id_, webui_;
-  bool q38_ = false, gemma_ = false, ink_ = false;  // (ink_: Inkling 2, src/chat_inkling.h)
+  bool q38_ = false, gemma_ = false, ink_ = false, spark_ = false;  // (ink_: Inkling 2; spark_: Spark-X2.5/2.6)
   int ink_user_ = -1;  // (Inkling 2: <|message_user|>)
   bool rings_ = false;  // (ring caches, no recurrent state: a prefix is reused by rewind(), not snapshots)
 

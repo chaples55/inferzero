@@ -83,6 +83,7 @@ class Tokenizer {
     // DeepSeek-V4.1 (joyai-llm, llama.cpp's name for DeepSeek-V3's split): pretokenize_ds3
     const std::string pre = f.get_str("tokenizer.ggml.pre");
     ds3_ = pre == "joyai-llm" || pre == "deepseek-v3";
+    spark25_ = pre == "spark2_5";
     // Inkling 2 (llama.cpp: pre "inkling2" = GPT-4o's split, ignore_merges, no BOS): pretokenize_gpt4o, and a word
     // that is a token as a whole is that token, before any merge
     gpt4o_ = pre == "inkling2";
@@ -224,7 +225,7 @@ class Tokenizer {
   }
 
  private:
-  bool spm_ = false, gpt2_ = false, ds3_ = false, gpt4o_ = false, ignore_merges_ = false;
+  bool spm_ = false, gpt2_ = false, ds3_ = false, spark25_ = false, gpt4o_ = false, ignore_merges_ = false;
 
   // GPT-4o's pre-tokenizer (Inkling 2), as llama.cpp runs it (LLAMA_VOCAB_PRE_TYPE_GPT4O: no custom splitter, std::regex
   // on its "collapsed" text, src/unicode.cpp), the regex
@@ -340,7 +341,8 @@ class Tokenizer {
   // cuts codepoints to 16 bits there (wchar_t), so a few above U+FFFF (CJK Ext B U+24E00-29FA5, ...) next to a space
   // or a letter split differently in its Windows builds: " \U00024E00" is [223,175,100,119,225] there, [86387,...] here
   // and in the reference tokenizer.
-  static void pretokenize_ds3(const std::vector<uint32_t>& c, std::vector<std::pair<size_t, size_t>>& words) {
+  static void pretokenize_ds3(const std::vector<uint32_t>& c, std::vector<std::pair<size_t, size_t>>& words,
+                              bool spark25 = false) {
     const size_t n = c.size();
     std::vector<uint8_t> k(n);  // per codepoint: its collapsed class
     enum : uint8_t { kOther, kWs, kN, kL, kM, kP, kS };
@@ -380,21 +382,26 @@ class Tokenizer {
           size_t j = pre_ok && i + 1 < e && lm(i + 1) ? i + 1 : lm(i) ? i : e;
           if (j < e) { while (j < e && lm(j)) ++j; m = j; }
         }
-        //  ?[\p{P}\p{S}]+[\r\n]*
+        //  ?[\p{P}\p{S}]+[\r\n]* (spark2_5: no trailing [\r\n]*)
         if (!m) {
           size_t j = c[i] == ' ' && i + 1 < e && ps(i + 1) ? i + 1 : ps(i) ? i : e;
           if (j < e) {
             while (j < e && ps(j)) ++j;
-            while (j < e && nl(j)) ++j;
+            if (!spark25) while (j < e && nl(j)) ++j;
             m = j;
           }
+        }
+        if (!m && spark25 && nl(i)) {
+          m = i + 1;  // [\r\n]
         }
         if (!m && k[i] == kWs) {
           size_t j = i;
           while (j < e && k[j] == kWs) ++j;
           size_t last_nl = e;
-          for (size_t q = i; q < j; ++q)
-            if (nl(q)) last_nl = q;
+          if (!spark25) {
+            for (size_t q = i; q < j; ++q)
+              if (nl(q)) last_nl = q;
+          }
           if (last_nl < e) m = last_nl + 1;  // \s*[\r\n]+
           else if (j == e) m = j;            // \s+(?!\S) at the piece's end
           else if (j - i >= 2) m = j - 1;    // \s+(?!\S)
@@ -423,8 +430,13 @@ class Tokenizer {
     while (i < n) {
       size_t j = i;
       if (k[i] == kN) {
-        while (j < n && j - i < 3 && k[j] == kN) ++j;
-        words.push_back({i, j});
+        if (spark25) {
+          words.push_back({i, i + 1});  // trailing \p{N} pass splits digits individually
+          j = i + 1;
+        } else {
+          while (j < n && j - i < 3 && k[j] == kN) ++j;
+          words.push_back({i, j});
+        }
       } else {
         while (j < n && k[j] != kN) ++j;
         split2(i, j);
@@ -658,7 +670,7 @@ class Tokenizer {
     uni::utf8_decode(text, cps, offs);
     std::vector<std::pair<size_t, size_t>> words;
     if (gpt2_) pretokenize_gpt2(cps, words);
-    else if (ds3_) pretokenize_ds3(cps, words);
+    else if (ds3_ || spark25_) pretokenize_ds3(cps, words, spark25_);
     else if (gpt4o_) pretokenize_gpt4o(cps, words);
     else pretokenize(cps, words);
     for (auto& [a, b] : words) bpe_word(text.substr(offs[a], offs[b] - offs[a]), out);

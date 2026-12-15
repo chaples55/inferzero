@@ -157,7 +157,7 @@
     // Qwen's reasoning: presence_penalty 1.5 unless the request sets one (Qwen's recommendation for thinking, against
     // endless reasoning: the 35B once circled "Let's run." for 7,000 tokens without closing </think>); the answer and
     // its tool calls keep the request's value (0: code is not penalized for reusing its tokens)
-    const float think_pp = !gemma_ && !ink_ && !body["presence_penalty"].is_number() ? 1.5f : sp.presence_penalty;
+    const float think_pp = !gemma_ && !ink_ && !spark_ && !body["presence_penalty"].is_number() ? 1.5f : sp.presence_penalty;
     if (body["frequency_penalty"].is_number()) sp.frequency_penalty = (float)body["frequency_penalty"].as_number();
     if (body["repeat_penalty"].is_number()) sp.repeat_penalty = (float)body["repeat_penalty"].as_number();
     if (body["repeat_last_n"].is_number()) sp.repeat_last_n = (int)body["repeat_last_n"].as_clamped(64, -1, INT_MAX);
@@ -206,10 +206,16 @@
       if (!co.enable_thinking) ink_effort = Json("none");
       else if (re.is_number() || (re.is_string() && !re.as_string().empty())) ink_effort = re;
     }
+    std::string spark_effort;
+    if (spark_ && co.enable_thinking) {
+      const Json& re = body["reasoning_effort"].is_null() ? body["chat_template_kwargs"]["reasoning_effort"] : body["reasoning_effort"];
+      const std::string rs = re.is_string() ? re.as_string() : "";
+      spark_effort = (rs == "low" || rs == "medium") ? "low" : "high";
+    }
     try {
       prompt = raw_prompt ? body["__raw_prompt"].str()
                : ink_     ? inkling::render(messages, tools, ink_effort)
-               : jinja_   ? jinja_->render(rmsgs, tools, true, co.enable_thinking)
+               : jinja_   ? jinja_->render(rmsgs, tools, true, co.enable_thinking, spark_effort)
                           : render_qwen(messages, tools, co);
     } catch (const std::exception& e) {
       return rs.send(400, "application/json", err(e.what()).dump());
@@ -694,6 +700,7 @@
       parser_p = std::make_unique<gemma4::OutputParser>(in_thought, tools);
     }
     else if (ink_) parser_p = std::make_unique<inkling::OutputParser>();  // (Inkling 2: src/chat_inkling.h)
+    else if (spark_) parser_p = std::make_unique<spark::OutputParser>(co.enable_thinking, tools);
     else parser_p = std::make_unique<chat::OutputParser>(co.enable_thinking, tools);
     chat::OutputParserBase& parser = *parser_p;
     std::vector<int> gen;

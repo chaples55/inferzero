@@ -73,6 +73,8 @@ struct Hparams {
                        // output gate, 128-dim heads with RoPE over all dims, SwiGLU FFN
   bool ds41 = false;  // DeepSeek-V4.1-Flash (deepseek41): zero/engine_ds41.h
   bool inkling = false;  // Inkling 2 (inkling2 / inkling2_loop): zero/engine_inkling.h
+  bool spark = false;  // Spark-X2.5 / Spark-X2.6 dense Transformer (spark2_5): zero/engine_spark.h
+  int n_rot_swa = 0;
   bool swa_rings = false;  // sliding-window layers in ring caches (Gemma 4): no recurrent state, a cached
                           // prefix is reused by rewind() while the rings still hold it, per-layer KV geometry (kv_layers)
   int n_layer = 0, n_embd = 0, n_ff = 0, n_head = 0, n_head_kv = 0, head_dim = 0, n_rot = 0, n_vocab = 0;
@@ -2069,7 +2071,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (hp.hc && fn_precise()) q2_ = true;  // (Flash Next's precise mode: two passes, the experts too)
     // (Qwen3 dense: float attention as well, the int8 one is far off: f32 reference, 72-token prompt, q / K / V rounded
     //  to int8 per row KL 0.159, per 32 values 0.123; f16 K / V 0.0066 with the int8 matmul inputs)
-    frows_ = (q2_ && hp.gemma) || hp.qwen3;
+    frows_ = (q2_ && hp.gemma) || hp.qwen3 || hp.spark;
     // (Gemma 4 E2B / E4B (per-layer embeddings): one int8 pass for the matmuls, the float attention kept; the
     //  user's limit is KL 0.015 and the one-pass E4B measured 0.0010 with int8 attention as well (2026-10-23).
     //  ARC_G4_Q2MM=1: two passes there too, as before)
@@ -2354,6 +2356,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (&L == &layers_.front()) ink_forward(T, Mp);
       return;
     }
+    if (hp.spark) return spark_layer(L, T, Mp);
     if (hp.hc) {  // Flash Next: each block reads the mixed streams and adds its output to every stream
       // (ARC_HC_RINV: each combine tagged 2 il + block; a mixer takes the streams' 1 / rms from the combine just before
       //  it, the tag it names: the previous layer's FFN combine, none before the first layer or the PLE layer's block)
@@ -2645,6 +2648,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "engine_flashnext.h"  // (Qwen3.8 Flash Next)
 #include "engine_ds41.h"  // (DeepSeek-V4.1-Flash)
 #include "engine_inkling.h"  // (Inkling 2, docs/inkling2.md)
+#include "engine_spark.h"  // (Spark-X2.5 / Spark-X2.6)
 #include "engine_dspark.h"  // (its DSpark drafter, I2 step 6)
 
 #include "engine_qwen.h"  // (Qwen layers)

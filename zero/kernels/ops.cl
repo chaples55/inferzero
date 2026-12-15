@@ -389,8 +389,9 @@ __kernel void rmsnorm_h8r(__global const float* x, int row_off, __global const f
 #endif  // H8NORM
 
 inline float gelu_tanh(float x) { return 0.5f * x * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x))); }
+inline float wh_gelu_erf(float x) { return 0.5f * x * (1.0f + erf(x * 0.70710678118654752f)); }
 
-// y = silu(gate) * up (or gelu_tanh(gate) * up) from gu[m] = [gate(F) | up(F)], quantized (K = F).
+// y = silu(gate) * up (gelu=0), gelu_tanh(gate) * up (gelu=1), or gelu_erf(gate) * up (gelu=2), quantized (K = F).
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void swiglu_quant(__global const float* gu, int F, int M, int M_valid, __global char* aq,
                            __global float* asc, __global ushort* absum, int act32, int fused, int gelu) {
@@ -419,7 +420,10 @@ __kernel void swiglu_quant(__global const float* gu, int F, int M, int M_valid, 
       } else {
         const float16 u = vload16(0, gr + F + base);
         const float uv[16] = {u.s0, u.s1, u.s2, u.s3, u.s4, u.s5, u.s6, u.s7, u.s8, u.s9, u.sa, u.sb, u.sc, u.sd, u.se, u.sf};
-        if (gelu) {
+        if (gelu == 2) {
+#pragma unroll
+          for (int i = 0; i < 16; ++i) v[i] = wh_gelu_erf(gv[i]) * uv[i];
+        } else if (gelu) {
 #pragma unroll
           for (int i = 0; i < 16; ++i) v[i] = gelu_tanh(gv[i]) * uv[i];
         } else {
@@ -437,10 +441,37 @@ __kernel void swiglu_quant(__global const float* gu, int F, int M, int M_valid, 
   }
 }
 
+// Spark-X2.6 head-wise sigmoid attention output gate + quantization for wo (HD = 256, 1 superblock = 1 head).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void spark_gate_quant(__global const float* o, __global const float* gate, int nh, int M, int M_valid,
+                               __global char* aq, __global float* asc, __global ushort* absum, int act32) {
+  const int m = get_group_id(1);
+  const bool valid = m < M_valid;
+  const int lane = get_sub_group_local_id();
+  const int K = nh * 256;
+  __global const float* orow = o + (size_t)m * K;
+  const int nsg = get_num_groups(0) * get_num_sub_groups();
+  for (int s = get_group_id(0) * get_num_sub_groups() + get_sub_group_id(); s < nh; s += nsg) {
+    const int base = s * 256 + 16 * lane;
+    float v[16];
+    if (!valid) {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = 0.0f;
+    } else {
+      const float g = 1.0f / (1.0f + exp(-gate[(size_t)m * nh + s]));
+      const float16 ov = vload16(0, orow + base);
+      const float x[16] = {ov.s0, ov.s1, ov.s2, ov.s3, ov.s4, ov.s5, ov.s6, ov.s7,
+                           ov.s8, ov.s9, ov.sa, ov.sb, ov.sc, ov.sd, ov.se, ov.sf};
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = x[i] * g;
+    }
+    quant_store16(v, s, m, M, K, aq, asc, absum, act32);
+  }
+}
+
 // ---- Whisper (zero/whisper_engine.h): its LayerNorms and the GELU of its FFN together with the next GEMM's
 // quantization, one launch instead of two or three (the values as zero/kernels/whisper.cl wh_bias_res /
 // wh_layernorm / wh_bias_gelu compute them, quantized as swiglu_quant does; no f32 copy written in between)
-inline float wh_gelu_erf(float x) { return 0.5f * x * (1.0f + erf(x * 0.70710678118654752f)); }
 // with_res: x[m] += y[m] + rb first (the residual after a projection; rows < M_valid); then the LayerNorm (eps 1e-5,
 // g, b) of row m, quantized; rows >= M_valid quantize as zeros. grid (256, Mp), local (256, 1).
 __attribute__((intel_reqd_sub_group_size(SG)))

@@ -481,7 +481,7 @@ static std::vector<ModelInfo> scan_models() {
         drafter = drafter || lower(s.path().filename().string()).rfind("mtp-", 0) == 0;
     m.supported = m.arch == "qwen35" || m.arch == "qwen35moe" || m.arch == "gemma4";  // (MoE: GSQ or standard experts)
     // (Inkling 2, since the real file's KL against ref_forward, 2026-11-24: 0.0048 prompt / 0.0043 decode, docs/inkling2.md)
-    m.supported = m.supported || m.arch == "inkling2" || m.arch == "inkling2_loop";
+    m.supported = m.supported || m.arch == "inkling2" || m.arch == "inkling2_loop" || m.arch == "spark2_5";
     m.supported = m.supported || m.arch == "qwen4exp";  // (Qwen3.8 Flash Next: inferzero only, experts streamed)
     // (Qwen4-35B-A3B: offered as experimental on today's Flash Next path (the user, 2026-12-04 evening, reversing the
     //  morning's "never released on this path"), for users to test. Its KL is within the limit (0.0133 sparse,
