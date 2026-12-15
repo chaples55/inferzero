@@ -4,6 +4,15 @@
 // Inter-loop RMSNorm with output_norm.weight runs after each loop boundary when !skip_loop_final_norm (matching
 // modeling_nanbeige.py and llama.cpp src/models/nanbeige.cpp). No QK-norm; adjacent-pair NORM RoPE (-DROPE_NORM).
 // A part of class Engine (zero/engine.h), included inside the class body, not a header of its own.
+// Hooks outside this file (CONTRIBUTING.md 3.3):
+//   zero/engine_setup.h    (load_hparams, kv_v4r, weight size scan)
+//   zero/engine_load.h     (build_kernels, load_weights, --split layer guard, MTP skip)
+//   zero/engine_alloc.h    (rope_tab_ allocation)
+//   zero/engine.h          (Hparams fields, q2_init, run_layer, #include)
+//   zero/engine_slots.h    (kv_pos_bytes)
+//   zero/engine_sessions.h (state_flags, frows_est)
+//   zero/mgpu/engine_tp_shard.h (--gpus guard)
+//   zero/xe2/engine_xe2.h  (H8 / 140T guards when ARC_NB_Q2=1)
 
   cl_kernel k_rmsnorm_inplace_ = nullptr;
   cl_kernel k_nb_prep_ = nullptr, k_nb_fa_g_ = nullptr, k_nb_fa_gc_ = nullptr, k_nb_fa_gh_ = nullptr;
