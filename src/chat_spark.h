@@ -120,7 +120,7 @@ class OutputParser : public chat::OutputParserBase {
     const auto cs = tool_calls(text);
     std::vector<chat::PartialToolCall> out;
     out.reserve(cs.size());
-    for (const auto& c : cs) out.push_back({c.name, c.args.dump()});
+    for (const auto& c : cs) out.push_back({c.name, c.arguments.dump(), true});
     return out;
   }
 

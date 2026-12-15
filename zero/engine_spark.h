@@ -9,6 +9,11 @@
   cl_kernel k_sp_fa_g_ = nullptr, k_sp_fa_gc_ = nullptr, k_sp_fa_gh_ = nullptr;
   cl_kernel k_sp_gate_quant_ = nullptr;
 
+  static bool sp_q2_wanted() {
+    static const bool off = getenv("ARC_SP_Q2") && atoi(getenv("ARC_SP_Q2")) == 0;
+    return !off;
+  }
+
   void load_hparams_spark() {
     const std::string a = hp.arch;
     auto I = [&](const std::string& k, int64_t def = -1) {
@@ -234,7 +239,8 @@
       int nn = nh, MM = Mp, TT = T, a32 = a_out;
       set_args(k_sp_gate_quant_, 0, o_, spark_g_, nn, MM, TT, aq_, asc_, absum_, a32);
       const size_t sg = wide_rows(T) ? (size_t)nh : 16;
-      size_t gws[2] = {wide_rows(T) ? 16 * sg : 256, (size_t)Mp}, lws[2] = {wide_rows(T) ? 16 : 256, 1};
+      size_t gws[2] = {wide_rows(T) ? 16 * sg : 256, (size_t)Mp},
+             lws[2] = {(size_t)(wide_rows(T) ? 16 : 256), 1};
       run("attn_gate_quant", k_sp_gate_quant_, 2, gws, lws);
     }
     linear("gemm_o", L.wo, Mp, x_, E, 0, 1, a_out);
