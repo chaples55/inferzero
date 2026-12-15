@@ -208,9 +208,11 @@
     }
     std::string spark_effort;
     if (spark_ && co.enable_thinking) {
+      static const std::string def_eff =
+          getenv("ARC_SPARK_EFFORT") && std::string(getenv("ARC_SPARK_EFFORT")) == "low" ? "low" : "high";
       const Json& re = body["reasoning_effort"].is_null() ? body["chat_template_kwargs"]["reasoning_effort"] : body["reasoning_effort"];
       const std::string rs = re.is_string() ? re.as_string() : "";
-      spark_effort = (rs == "low" || rs == "medium") ? "low" : "high";
+      spark_effort = rs.empty() ? def_eff : (rs == "low" || rs == "medium") ? "low" : "high";
     }
     try {
       prompt = raw_prompt ? body["__raw_prompt"].str()
