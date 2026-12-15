@@ -767,9 +767,14 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (opt.mtp) zlog::eprintf("inferzero: --draft dflash without a DFlash2 drafter: the MTP block drafts\n");
       opt.mtp_block = true;
     }
-    if (!opt.dspark.empty() && !hp.inkling)  // (the DSpark drafter is Inkling 2's: loaded only there)
-      LOG_WRN("--dspark: this model is not Inkling 2; the drafter is not loaded\n");
-    if (opt.mtp_drafts <= 0) opt.mtp_drafts = !opt.dspark.empty() && hp.inkling ? dsp_drafts_default() : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
+    if (!opt.dspark.empty() && !hp.inkling && !hp.spark)  // (the DSpark drafter: Inkling 2 or Spark2.5)
+      LOG_WRN("--dspark: this model is not Inkling 2 or Spark2.5; the drafter is not loaded\n");
+    if (opt.mtp_drafts <= 0)
+      opt.mtp_drafts = !opt.dspark.empty() && hp.spark
+                           ? (getenv("ARC_DSP_DRAFTS") ? std::clamp(atoi(getenv("ARC_DSP_DRAFTS")), 1, 7) : 7)
+                           : !opt.dspark.empty() && hp.inkling ? dsp_drafts_default()
+                           : !opt.dflash.empty()               ? 7
+                                                               : xe2_mtp_drafts(mtp_block_drafts());
     auto t0 = std::chrono::steady_clock::now();
     plan_weights();
     stream_ = hp.moe_std && opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM");
@@ -1159,6 +1164,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     for (auto& S : inks_) { z(S.kc); z(S.vc); }
     for (auto& S : dsl_) { z(S.cc); z(S.ic); z(S.pend); z(S.ring); }
     for (auto& L : dsp_l_) { z(L.kc); z(L.vc); }
+    for (auto& L : sp_dsp_l_) { z(L.kc); z(L.vc); }
+    sp_dsp_cn_ = 0;
     clFinish(cl_.queue);
   }
 
@@ -1728,6 +1735,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (written_hi_ - 1 - swa_cap_ >= P - hp.n_swa) return false;  // those slots were overwritten since
     if (swa_lo_ > 0 && P - hp.n_swa < swa_lo_) return false;  // a loaded conversation keeps K/V from there
     pos = P;
+    if (sp_dsp_) sp_dsp_cn_ = std::min(sp_dsp_cn_, P);
     return true;
   }
 
@@ -2096,7 +2104,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   }
   // the longest row written into aq_ (the shared expert's input, and the MTP head's 2 * n_embd, count too)
   int aq_max_k() const {
-    return std::max({hp.n_embd, 2 * hp.n_embd, std::max(hp.n_ff, mtp_g_ff_), hp.ssm_d_inner, std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp});
+    return std::max({hp.n_embd, 2 * hp.n_embd, std::max(hp.n_ff, mtp_g_ff_), hp.ssm_d_inner,
+                     std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp,
+                     (hp.spark && !opt.dspark.empty()) ? 5 * hp.n_embd : 0});
   }
   void matmul(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32,
               const std::source_location plan_loc = std::source_location::current()) {
@@ -2650,6 +2660,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "engine_ds41.h"  // (DeepSeek-V4.1-Flash)
 #include "engine_inkling.h"  // (Inkling 2, docs/inkling2.md)
 #include "engine_spark.h"  // (Spark-X2.5 / Spark-X2.6)
+#include "engine_dspark_spark.h"  // (Spark-X2.6 DSpark drafter)
 #include "engine_dspark.h"  // (its DSpark drafter, I2 step 6)
 
 #include "engine_qwen.h"  // (Qwen layers)

@@ -133,6 +133,7 @@
       expect(L.down, hp.n_embd, hp.n_ff, p + "ffn_down.weight");
       clFinish(cl_.queue);
     }
+    if (!opt.dspark.empty()) load_spark_dspark(opt.dspark);
   }
 
   void layer_spark_attn(Layer& L, int T, int Mp) {
@@ -270,4 +271,8 @@
     if (dbg_rows) dbg_row(T - 1);
     layer_spark_ffn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);
+    if (sp_dsp_) {
+      sp_dsp_tap(L.il, T);
+      if (L.il == hp.n_layer - 1 && !spec_) sp_dsp_commit(0, T, pos);
+    }
   }

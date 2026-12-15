@@ -469,6 +469,113 @@ __kernel void spark_gate_quant(__global const float* o, __global const float* ga
   }
 }
 
+// Spark DSpark: copy target layer output x[m, E] into tap[m, k * E .. (k + 1) * E] with per-tap RMSNorm (fc_norm[k]).
+// grid (256, T), local (256, 1).
+__kernel void spark_tap_norm(__global const float* x, __global const float* w, __global float* tap, int E, int NT,
+                             int k, float eps) {
+  const int m = get_group_id(1), l = get_local_id(0);
+  __global const float* xr = x + (size_t)m * E;
+  float ss = 0.0f;
+  for (int i = l; i < E; i += 256) ss += xr[i] * xr[i];
+  ss = work_group_reduce_add(ss);
+  const float r = rsqrt(ss / E + eps);
+  __global const float* wk = w + (size_t)k * E;
+  __global float* dst = tap + ((size_t)m * NT + k) * E;
+  for (int i = l; i < E; i += 256) dst[i] = xr[i] * r * wk[i];
+}
+
+// Spark DSpark: apply NEOX RoPE (HD = 256, full 256 dims) to injected K [T, nkv * 256] and store f16 K/V to ring cache.
+// grid (16 * nkv, T), local (16, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void spark_dsp_kv_store(__global const float* kin, __global const float* vin, int nkv, int p0, float base,
+                                 __global half* kc, __global half* vc, int cap) {
+  const int m = get_global_id(1), kvh = get_global_id(0) / 16, lane = get_sub_group_local_id();
+  const int pos = p0 + m, slot = pos % cap;
+  __global const float* ks = kin + ((size_t)m * nkv + kvh) * 256 + 16 * lane;
+  __global const float* vs = vin + ((size_t)m * nkv + kvh) * 256 + 16 * lane;
+  float kv[16];
+  for (int i = 0; i < 16; ++i) kv[i] = ks[i];
+  for (int i = 0; i < 16; ++i) {
+    const float pv = intel_sub_group_shuffle_xor(kv[i], 8);
+    const int e = 16 * lane + i, fi = e & 127;
+    const float th = (float)pos * pow(base, -2.0f * (float)fi / 256.0f);
+    const float c = cos(th), sn = sin(th);
+    kv[i] = e < 128 ? kv[i] * c - pv * sn : kv[i] * c + pv * sn;
+  }
+  __global half* kd = kc + ((size_t)kvh * cap + slot) * 256 + 16 * lane;
+  __global half* vd = vc + ((size_t)kvh * cap + slot) * 256 + 16 * lane;
+  for (int i = 0; i < 16; ++i) {
+    vstore_half(kv[i], 0, kd + i);
+    vstore_half(vs[i], 0, vd + i);
+  }
+}
+
+// Spark DSpark: apply NEOX RoPE (HD = 256) in-place to draft block Q [B, nh * 256] and K_blk [B, nkv * 256].
+// grid (16 * (nh + nkv), B), local (16, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void spark_dsp_rope(__global float* q, __global float* kb, int nh, int nkv, int p0, float base) {
+  const int m = get_global_id(1), hs = get_global_id(0) / 16, lane = get_sub_group_local_id();
+  const int pos = p0 + m;
+  __global float* p = hs < nh ? q + ((size_t)m * nh + hs) * 256 + 16 * lane
+                              : kb + ((size_t)m * nkv + (hs - nh)) * 256 + 16 * lane;
+  float v[16];
+  for (int i = 0; i < 16; ++i) v[i] = p[i];
+  for (int i = 0; i < 16; ++i) {
+    const float pv = intel_sub_group_shuffle_xor(v[i], 8);
+    const int e = 16 * lane + i, fi = e & 127;
+    const float th = (float)pos * pow(base, -2.0f * (float)fi / 256.0f);
+    const float c = cos(th), sn = sin(th);
+    p[i] = e < 128 ? v[i] * c - pv * sn : v[i] * c + pv * sn;
+  }
+}
+
+// Spark DSpark: non-causal SWA attention for draft block (B <= 8, HD = 256) over context f16 ring [ctx_lo..ctx_hi)
+// plus all B block keys/values, fused with head-wise sigmoid output gate.
+// grid (16, nh, B), local (16, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void spark_dsp_attn(__global const float* q, __global const half* kc, __global const half* vc,
+                             __global const float* kb, __global const float* vb, __global const float* gate,
+                             __global float* out, int nh, int nkv, int B, int cap, int ctx_lo, int ctx_hi) {
+  const int lane = get_sub_group_local_id(), h = get_global_id(1), b = get_global_id(2);
+  const int kvh = h / (nh / nkv);
+  const float scale = 0.0625f;  // 1 / sqrt(256)
+  __global const float* qp = q + ((size_t)b * nh + h) * 256 + 16 * lane;
+  float qv[16], acc[16];
+  for (int i = 0; i < 16; ++i) { qv[i] = qp[i] * scale; acc[i] = 0.0f; }
+  float mx = -1e30f, sum = 0.0f;
+  // 1. Committed context keys/values in SWA ring
+  for (int c = ctx_lo; c < ctx_hi; ++c) {
+    const int slot = c % cap;
+    __global const half* kp = kc + ((size_t)kvh * cap + slot) * 256 + 16 * lane;
+    __global const half* vp = vc + ((size_t)kvh * cap + slot) * 256 + 16 * lane;
+    float dot = 0.0f;
+    for (int i = 0; i < 16; ++i) dot += qv[i] * vload_half(i, kp);
+    dot = sub_group_reduce_add(dot);
+    const float nm = fmax(mx, dot);
+    const float alpha = exp(mx - nm), p = exp(dot - nm);
+    sum = sum * alpha + p;
+    for (int i = 0; i < 16; ++i) acc[i] = acc[i] * alpha + p * vload_half(i, vp);
+    mx = nm;
+  }
+  // 2. All B draft-block keys/values (non-causal)
+  for (int j = 0; j < B; ++j) {
+    __global const float* kp = kb + ((size_t)j * nkv + kvh) * 256 + 16 * lane;
+    __global const float* vp = vb + ((size_t)j * nkv + kvh) * 256 + 16 * lane;
+    float dot = 0.0f;
+    for (int i = 0; i < 16; ++i) dot += qv[i] * kp[i];
+    dot = sub_group_reduce_add(dot);
+    const float nm = fmax(mx, dot);
+    const float alpha = exp(mx - nm), p = exp(dot - nm);
+    sum = sum * alpha + p;
+    for (int i = 0; i < 16; ++i) acc[i] = acc[i] * alpha + p * vp[i];
+    mx = nm;
+  }
+  const float g = 1.0f / (1.0f + exp(-gate[(size_t)b * nh + h]));
+  const float inv = (sum > 0.0f ? g / sum : 0.0f);
+  __global float* dst = out + ((size_t)b * nh + h) * 256 + 16 * lane;
+  for (int i = 0; i < 16; ++i) dst[i] = acc[i] * inv;
+}
+
 // ---- Whisper (zero/whisper_engine.h): its LayerNorms and the GELU of its FFN together with the next GEMM's
 // quantization, one launch instead of two or three (the values as zero/kernels/whisper.cl wh_bias_res /
 // wh_layernorm / wh_bias_gelu compute them, quantized as swiglu_quant does; no f32 copy written in between)
