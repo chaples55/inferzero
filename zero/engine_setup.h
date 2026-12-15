@@ -41,6 +41,7 @@
     if (a == "qwen3" || a == "qwen3vl") return load_hparams_qwen3();
     if (a == "deepseek41") return load_hparams_ds41();
     if (a == "inkling2" || a == "inkling2_loop") return load_hparams_inkling();  // (zero/engine_inkling.h)
+    if (a == "nanbeige") return load_hparams_nanbeige();  // (zero/engine_nanbeige.h)
     if (a != "qwen35" && a != "qwen35moe" && a != "qwen4exp") throw std::runtime_error("unsupported architecture: " + a);
     hp.moe = a == "qwen35moe" || a == "qwen4exp";
     hp.hc = a == "qwen4exp";
@@ -368,7 +369,7 @@
   // the shards of a split model included. With it unset every build option and buffer is as before
   bool kv_v4r() const {
     static const bool on = getenv("ARC_KV_V4R") && atoi(getenv("ARC_KV_V4R")) != 0;
-    return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !hp.qwen3 && !hp.ds41 && !hp.inkling &&
+    return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !hp.qwen3 && !hp.ds41 && !hp.inkling && !hp.nanbeige &&
            hp.head_dim == 256;
   }
   std::string v4r_opt() const { return kv_v4r() ? " -DV4R" + v4w_opt() : ""; }
@@ -452,9 +453,16 @@
     }
     size_t raw = 0, w8 = 0;
     double raw_s = 0, w8_s = 0;  // (a split model: this shard's part, tp_weight_share in zero/mgpu/engine_tp_shard.h)
+    const int lb = std::max(0, opt.pp_begin), le = opt.pp_end < 0 ? hp.n_layer : std::min(opt.pp_end, hp.n_layer);
     for (auto& t : f_.tensors) {
       int il = -1;
-      if (t.dims.size() != 2 || sscanf(t.name.c_str(), "blk.%d.", &il) != 1 || il >= hp.n_layer) continue;
+      const int nl_w = hp.nanbeige ? hp.n_layer_phys : hp.n_layer;
+      if (t.dims.size() != 2 || sscanf(t.name.c_str(), "blk.%d.", &il) != 1 || il >= nl_w) continue;
+      if (hp.nanbeige && (lb > 0 || le < hp.n_layer)) {
+        bool used = false;
+        for (int j = lb; j < le && !used; ++j) used = (j % hp.n_layer_phys) == il;
+        if (!used) continue;
+      }
       raw += (size_t)stored_bytes(t);  // (Q4_1 / Q5_0 / Q8_1 at their Q8_0 size on the card, #88)
       w8 += (size_t)t.dims[0] * t.dims[1] * 41 / 40;
       if (tp_on()) {
