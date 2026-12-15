@@ -159,7 +159,7 @@ inline std::string render(const Json& messages, const Json& tools, const ChatOpt
       }
       out += "<|im_end|>\n";
     } else if (r == "tool") {
-      if (i > 0 && role(i - 1) != "tool") out += "<|im_start|>user";
+      if (i == 0 || role(i - 1) != "tool") out += "<|im_start|>user";
       out += "\n<tool_response>\n" + content + "\n</tool_response>";
       if (i + 1 == n || role(i + 1) != "tool") out += "<|im_end|>\n";
     } else if (!r.empty()) {

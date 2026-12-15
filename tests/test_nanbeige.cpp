@@ -115,6 +115,14 @@ static void test_chat_template() {
     try { (void)nanbeige::render(msgs, Json(), ChatOptions{}); } catch (const std::exception&) { threw = true; }
     CHECK(threw, "late system message throws");
   }
+
+  // 7. Leading tool message (index 0) still opens <|im_start|>user
+  {
+    const Json msgs = Json::parse(R"([{"role":"tool","content":"ok"}])");
+    const std::string r = nanbeige::render(msgs, Json(), ChatOptions{});
+    CHECK(r.find("<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n") != std::string::npos,
+          "leading tool message opens user turn");
+  }
 }
 
 static void test_spm_llama_tokenizer() {
