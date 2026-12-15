@@ -854,6 +854,7 @@ static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
                                std::to_string(eo.pp_size) + sim : std::string()) +  // (a layer split: a stage's)
          "|kf" + std::string(getenv("ARC_G4_KF16") ? getenv("ARC_G4_KF16") : "") + "/" +
          std::string(getenv("ARC_Q3_KF32") ? getenv("ARC_Q3_KF32") : "") +  // (the float K rows' size)
+         (getenv("ARC_NB_Q2") && atoi(getenv("ARC_NB_Q2")) != 0 ? "|nbq2" : "") +
          hc_rows_tag(model) +
          // (the GPU memory kept free, in MiB: a row worked out with another margin is not this plan's. The laptop's 27B
          //  got a row of the old plan back, "kept free 1.17" and "left -0.59", #117 review, 2026-12-01)
