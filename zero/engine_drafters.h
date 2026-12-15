@@ -203,6 +203,21 @@
     return make_weight(GGML_Q4_0, q.data(), q.size(), N, K);
   }
   void load_dflash_gguf(const std::string& path) {
+    dfl_close();
+    dfl_tl_.clear();
+    dfl_fc_.clear();
+    dfl_l_.clear();
+    struct DflGuard {
+      Engine& e;
+      bool armed = true;
+      ~DflGuard() {
+        if (!armed) return;
+        e.dfl_close();
+        e.dfl_tl_.clear();
+        e.dfl_fc_.clear();
+        e.dfl_l_.clear();
+      }
+    } guard{*this};
     dfl_gf_ = std::make_unique<GgufFile>(path);
     const GgufFile& g = *dfl_gf_;
     if (g.get_str("general.architecture", "") != "dflash")
@@ -254,7 +269,7 @@
     };
     auto gw = [&](const std::string& n, int eN, int eK) {
       const GgufTensor& t = g.get(n);
-      if (t.dims.size() != 2 || (int)t.dims[0] != eK || (int)t.dims[1] != eN)
+      if (t.dims.size() != 2 || t.dims[0] != (uint64_t)eK || t.dims[1] != (uint64_t)eN)
         throw std::runtime_error("DFlash: unexpected matrix shape for " + n);
       if (float_type(t.type)) {
         std::vector<float> v((size_t)eN * eK);
@@ -295,7 +310,7 @@
     dfl_pred_t_ = &g.get("selector_predecessor.weight");
     dfl_succ_t_ = &g.get("selector_successor.weight");
     for (const GgufTensor* cb : {dfl_pred_t_, dfl_succ_t_})
-      if (cb->dims.size() != 2 || (int)cb->dims[0] != dfl_rank_ || (int)cb->dims[1] < hp.n_vocab)
+      if (cb->dims.size() != 2 || cb->dims[0] != (uint64_t)dfl_rank_ || cb->dims[1] < (uint64_t)hp.n_vocab)
         throw std::runtime_error("DFlash: " + cb->name + " does not match the model's vocabulary and the rank");
     const GgufTensor& cb0 = g.get("blk.0.attn_conv_base");
     dfl_base_2side_ = cb0.dims.size() == 3 && cb0.dims[2] == 2;
@@ -327,6 +342,7 @@
       fill(D.rv, rb);
       clFinish(cl_.queue);
     }
+    guard.armed = false;
     has_mtp = dfl_ = true;
     if (!opt.dry)
       zlog::eprintf("DFlash2 drafter: %d layers, block %d%s, %zu target layers, %s\n", nl, dfl_B_,
@@ -380,7 +396,8 @@
     }
     dfl_pred_ = (const uint16_t*)dfl_t("candidate_selector.predecessor_codebook").data;
     dfl_succ_ = (const uint16_t*)dfl_t("candidate_selector.successor_codebook").data;
-    dfl_base_2side_ = hp.nanbeige && dfl_t("layers.0.attention_conv.base_kernel").shape.size() == 3;
+    const auto& bk = dfl_t("layers.0.attention_conv.base_kernel").shape;
+    dfl_base_2side_ = hp.nanbeige && bk.size() == 3 && bk[0] == 2;
     dfl_l_.resize(nl);
     for (int l = 0; l < nl; ++l) {
       DflLayer& D = dfl_l_[l];
