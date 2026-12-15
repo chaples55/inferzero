@@ -391,8 +391,7 @@
   bool attnx_check() {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
     // one kv head, its q heads, 40 tokens at position 0 over a 48-slot cache: three tiles, the last one partial
-    const int hpg = hp.n_head / hp.n_head_kv, hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256;
-    const int nh = hpg, M = 40, cap = 48;
+    const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256, nh = hpg, M = 40, cap = 48;
     const int nbc = cap / 16, blk_u = 4 * hd, tpw = attn_tpw(), lsz = attn_lsz();
     // (with ARC_KV_V4R both forms are built with -DV4R and read the first half of vq as 4-bit blocks: the same random
     //  bytes on both sides, inside the buffer; the same for attnfx_check)
@@ -469,13 +468,13 @@
     // (an iGPU only where XMX passed its start-time checks, speed included (xmx_): one whose check kept DP4a runs the
     //  GPU's own defaults; audit 2026-11-17)
     const bool on = ap.fx < 0 ? ap.fx_kind && (!zrt::integrated() || xmx_) : ap.fx == 1;
-    const int hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256;
+    const int hd = hp.qwen3 ? hp.head_dim : 256;
     const bool model = !hp.gemma && !hp.swa_rings && hd % 32 == 0 && hd <= 256 && !attn_q8_defs_.empty();
     if (cl_.sg8) return false;
     return on && cl_.xmx && model;
   }
   std::string attnfx_defs() const {
-    const int hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256, hpg = hp.n_head / hp.n_head_kv;
+    const int hd = hp.qwen3 ? hp.head_dim : 256, hpg = hp.n_head / hp.n_head_kv;
     // (the prefetch, its distance, the register file and the query's reads: the attention plan's since 2026-12-05,
     //  zero/gemm/attn_plan.h; the kind's entry or ARC_ATTN_PLAN's keys pf / pfd / grf / qre, or the switches below)
     const gemm::AttnPlan& ap = attn_plan();
@@ -539,8 +538,7 @@
   // head and its q heads, two cases (40 tokens at 0 over a 48-slot cache; 45 tokens at 27 over 80 slots: a partial span,
   // the causal edge inside a span, earlier keys). Returns the largest difference over the largest output value, or -1
   double attnfx_check() {
-    const int hpg = hp.n_head / hp.n_head_kv, hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256;
-    const int nh = hpg, tpw = attn_tpw(), lsz = attn_lsz();
+    const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256, nh = hpg, tpw = attn_tpw(), lsz = attn_lsz();
     const double tol = 2e-2;
     uint32_t seed = 4247;
     auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed; };
