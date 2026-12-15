@@ -95,6 +95,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `ops_attn_g.cl` | `attn_prep_g` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
 | `ops_attn_g.cl` | `ple_combine` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
 | `ops_attn_g.cl` | `ple_gate_quant` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
+| `ops_attn_g.cl` | `rmsnorm_inplace` | Phase 3: Nanbeige4.3 | Nanbeige inter-loop RMSNorm, stays its own kernel | tiny Nanbeige model, KL on real Nanbeige4.3-3B | old default |
 | `ops_attn_g.cl` | `rope_table` | Phase 2 (shared by every model) | a prologue / epilogue (RoPE table, the head's softcap) | golden | old default |
 | `ops_attn_g.cl` | `softcap_rows` | Phase 2 (shared by every model) | a prologue / epilogue (RoPE table, the head's softcap) | golden | old default |
 | `ops_dflash.cl` | `dfl_add` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |

@@ -408,7 +408,9 @@ static std::vector<ModelInfo> scan_models() {
       {"gemma-4-26B_q4_0-it.gguf", {"gemma4-26b", "g26"}},
       {"gemma-4-31B_q4_0-it.gguf", {"gemma4-31b", "g31"}},
       // (Unsloth's Inkling 2 Mini, the mainline file; supported since its KL, docs/inkling2.md)
-      {"Inkling-2-Mini-UD-Q8_K_XL.gguf", {"inkling-2-mini", "inkling"}}};
+      {"Inkling-2-Mini-UD-Q8_K_XL.gguf", {"inkling-2-mini", "inkling"}},
+      {"Nanbeige4.3-3B-Q6_K.gguf", {"nanbeige4.3-3b", "nb3b"}},
+      {"Nanbeige4.3-3B-Q4_K_M.gguf", {"nanbeige4.3-3b-q4", "nb3b-q4"}}};
   std::vector<ModelInfo> out;
   for (size_t i = 0; i < cands.size(); ++i) {
     const Cand& c = cands[i];
@@ -425,6 +427,7 @@ static std::vector<ModelInfo> scan_models() {
     try {
       GgufFile g(m.path);
       m.arch = g.get_str("general.architecture", "?");
+      if (m.arch == "dflash") continue;  // (a DFlash2 / DSpark drafter GGUF, not a chat model)
       gsq = g.get_str("inferzero.expert_format", "") == "gsq2-v1";
       m.ctx_train = g.get_int(m.arch + ".context_length", 0);
       nextn = g.get_int(m.arch + ".nextn_predict_layers", 0);
@@ -483,6 +486,7 @@ static std::vector<ModelInfo> scan_models() {
     // (Inkling 2, since the real file's KL against ref_forward, 2026-11-24: 0.0048 prompt / 0.0043 decode, docs/inkling2.md)
     m.supported = m.supported || m.arch == "inkling2" || m.arch == "inkling2_loop";
     m.supported = m.supported || m.arch == "qwen4exp";  // (Qwen3.8 Flash Next: inferzero only, experts streamed)
+    m.supported = m.supported || m.arch == "nanbeige";  // (Nanbeige4.3 looped dense Transformer)
     // (Qwen4-35B-A3B: offered as experimental on today's Flash Next path (the user, 2026-12-04 evening, reversing the
     //  morning's "never released on this path"), for users to test. Its KL is within the limit (0.0133 sparse,
     //  docs/design-qwen4.md); speed is untuned, and the shared GEMM layer's version will replace this path)
@@ -491,7 +495,8 @@ static std::vector<ModelInfo> scan_models() {
     m.vision = mmproj;  // (Gemma 4 12B: gemma4uv; E2B / E4B: gemma4v)
     m.audio = audio;
     // (Qwen3.8 Flash Next: its MTP head in an mtp-*.gguf next to it, QUEUE F34; the engine checks the file)
-    m.mtp = ((m.arch == "gemma4" || m.arch == "qwen4exp") && drafter) || nextn > 0;
+    const bool nb_dflash = m.arch == "nanbeige" && !find_dflash(m.path).empty();
+    m.mtp = ((m.arch == "gemma4" || m.arch == "qwen4exp") && drafter) || nextn > 0 || nb_dflash;
     const auto k = known.find(m.file);
     if (k != known.end()) {
       m.alias = k->second.first;
@@ -583,9 +588,10 @@ static std::vector<ModelInfo> scan_models() {
       all.push_back(e);
     }
     // a file with a DFlash2 drafter: its main variant also with one drafter only (to pick in Pi's /model)
-    // (one used only on request: "-df" alone, the main variant being the MTP block's already)
+    // (one used only on request: "-df" alone, the main variant being the MTP block's already; models without an MTP
+    //  block, such as Nanbeige, already use DFlash2 on their main variant and plain decoding on "-std")
     bool ask = false;
-    if (m.supported && all.back().base == m.alias && all[all.size() - vs.size()].mtp &&
+    if (m.supported && m.arch != "nanbeige" && all.back().base == m.alias && all[all.size() - vs.size()].mtp &&
         !find_dflash(m.path, &ask).empty()) {
       const ModelInfo main = all[all.size() - vs.size()];
       for (int d = ask ? 2 : 1; d <= 2; ++d) {
@@ -640,52 +646,116 @@ static bool dflash_fits(const Json& cfg, int64_t n_embd, int64_t n_layer, bool s
     if (!i.is_number() || i.as_int() < 0 || i.as_int() >= n_layer) return false;
   return same_version && !ids.empty();
 }
+static bool dflash_gguf_fits(const std::filesystem::path& p, int64_t n_embd, int64_t n_layer, int64_t n_vocab,
+                             const std::string& arch, const std::string& ver) {
+  const std::string fn = lower_ascii(p.filename().string());
+  if (p.extension() != ".gguf" || fn.find("dflash") == std::string::npos) return false;
+  try {
+    const GgufFile g(p.string());
+    if (g.get_str("general.architecture", "") != "dflash") return false;
+    if (!g.find("selector_hidden.weight") || !g.find("selector_predecessor.weight") ||
+        !g.find("selector_successor.weight"))
+      return false;
+    if (g.get_int("dflash.embedding_length", 0) != n_embd || g.get_int("dflash.attention.key_length", 128) != 128)
+      return false;
+    const auto& pred = g.get("selector_predecessor.weight");
+    if (n_vocab > 0 && (pred.dims.size() != 2 || (int64_t)pred.dims[1] < n_vocab)) return false;
+    const auto* tl = g.get_ints("dflash.target_layers");
+    if (!tl || tl->empty()) return false;
+    for (int64_t x : *tl)
+      if (x < 1 || x > n_layer) return false;
+    const std::string meta = lower_ascii(fn + " " + g.get_str("general.name", "") + " " +
+                                         g.get_str("general.basename", "") + " " +
+                                         g.get_str("general.base_model.0.name", ""));
+    const bool is_nb = meta.find("nanbeige") != std::string::npos;
+    if ((arch == "nanbeige") != is_nb) return false;
+    const std::string dv = qwen_version(meta);
+    if (!ver.empty() && !dv.empty() && dv != ver) return false;
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
 static std::string find_dflash(const std::string& model, bool* on_request) {
   namespace fs = std::filesystem;
   if (on_request) *on_request = false;
-  int64_t n_embd = 0, n_layer = 0;
+  int64_t n_embd = 0, n_layer = 0, n_vocab = 0;
+  std::string arch;
   // (the model's Qwen version from its file name, else its general.name / basename: a drafter named for another
   //  version is skipped. 2026-12-04: Qwen4-35B-A3B loaded Qwen3.6-35B-A3B's drafter. No version in any of them: the
   //  shapes alone decide, as before, so a renamed file still finds its drafter)
   std::string ver = qwen_version(fs::path(model).filename().string());
   try {
     const GgufFile g(model);
-    const std::string arch = g.get_str("general.architecture", "");
+    arch = g.get_str("general.architecture", "");
     n_embd = g.get_int(arch + ".embedding_length", 0);
-    n_layer = g.get_int(arch + ".block_count", 0) - g.get_int(arch + ".nextn_predict_layers", 0);
+    const int64_t loops = arch == "nanbeige" ? std::max<int64_t>(1, g.get_int(arch + ".num_loops", 1)) : 1;
+    n_layer = (g.get_int(arch + ".block_count", 0) - g.get_int(arch + ".nextn_predict_layers", 0)) * loops;
+    if (const GgufTensor* te = g.find("token_embd.weight"); te && te->dims.size() >= 2) n_vocab = (int64_t)te->dims[1];
     if (ver.empty()) ver = qwen_version(g.get_str("general.name", ""));
     if (ver.empty()) ver = qwen_version(g.get_str("general.basename", ""));
   } catch (const std::exception&) {
     return "";
   }
   if (n_embd <= 0 || n_layer <= 0) return "";
+  std::error_code ec;
+  // (a DFlash2 GGUF sitting next to the model file is taken first)
+  {
+    fs::path best;
+    fs::file_time_type best_t{};
+    for (const auto& e : dir_list(fs::path(model).parent_path())) {
+      if (!e.is_regular_file(ec) || !dflash_gguf_fits(e.path(), n_embd, n_layer, n_vocab, arch, ver)) continue;
+      const fs::file_time_type t = fs::last_write_time(e.path(), ec);
+      if (best.empty() || t > best_t) best = e.path(), best_t = t;
+    }
+    if (!best.empty()) return best.lexically_normal().string();
+  }
   std::vector<std::string> dirs;
   if (!hf_hub_dir().empty()) dirs.push_back(hf_hub_dir());
   for (const auto& d : extra_model_dirs())
     if (folder_reachable(fs::path(d)) == 1) dirs.push_back(d);
-  std::error_code ec;
   for (const auto& dir : dirs) {
     fs::path best;
     fs::file_time_type best_t{};
     bool best_ask = false;
+    auto consider = [&](const fs::path& p, bool ask) {
+      const fs::file_time_type t = fs::last_write_time(p, ec);
+      // (one that names its depth before one that does not, then the newest)
+      if (best.empty() || (best_ask && !ask) || (best_ask == ask && t > best_t))
+        best = p, best_t = t, best_ask = ask;
+    };
     for (const auto& d : dir_list(fs::path(dir))) {
       const std::string dn = lower_ascii(d.path().filename().string());
-      if (!d.is_directory(ec) || dn.rfind("models--", 0) != 0 || dn.find("dflash") == std::string::npos) continue;
+      if (d.is_regular_file(ec)) {
+        if (dflash_gguf_fits(d.path(), n_embd, n_layer, n_vocab, arch, ver)) consider(d.path(), false);
+        continue;
+      }
+      if (!d.is_directory(ec)) continue;
+      if (dn.rfind("models--", 0) != 0) {
+        for (const auto& e : dir_list(d.path()))
+          if (e.is_regular_file(ec) && dflash_gguf_fits(e.path(), n_embd, n_layer, n_vocab, arch, ver))
+            consider(e.path(), false);
+        continue;
+      }
+      if (dn.find("dflash") == std::string::npos) continue;
+      const bool is_nb = dn.find("nanbeige") != std::string::npos;
+      if ((arch == "nanbeige") != is_nb) continue;
       const std::string dv = qwen_version(dn);
       if (!ver.empty() && !dv.empty() && dv != ver) continue;  // (a drafter for another Qwen version)
       for (const auto& s : dir_list(d.path() / "snapshots")) {
-        if (!fs::exists(s.path() / "model.safetensors", ec)) continue;
-        std::ifstream f(s.path() / "config.json", std::ios::binary);
-        Json cfg;
-        if (!f || !Json::try_parse(std::string(std::istreambuf_iterator<char>(f), {}), cfg) || !cfg.is_object()) continue;
-        bool arch = false;
-        for (const auto& a : cfg["architectures"].items()) arch = arch || a.str() == "DFlash2DraftModel";
-        bool ask = false;
-        if (!arch || !dflash_fits(cfg, n_embd, n_layer, !ver.empty() && dv == ver, &ask)) continue;
-        const fs::file_time_type t = fs::last_write_time(s.path(), ec);
-        // (one that names its depth before one that does not, then the newest)
-        if (best.empty() || (best_ask && !ask) || (best_ask == ask && t > best_t))
-          best = s.path(), best_t = t, best_ask = ask;
+        if (fs::exists(s.path() / "model.safetensors", ec)) {
+          std::ifstream f(s.path() / "config.json", std::ios::binary);
+          Json cfg;
+          if (f && Json::try_parse(std::string(std::istreambuf_iterator<char>(f), {}), cfg) && cfg.is_object()) {
+            bool ok = false;
+            for (const auto& a : cfg["architectures"].items()) ok = ok || a.str() == "DFlash2DraftModel";
+            bool ask = false;
+            if (ok && dflash_fits(cfg, n_embd, n_layer, !ver.empty() && dv == ver, &ask)) consider(s.path(), ask);
+          }
+        }
+        for (const auto& e : dir_list(s.path()))
+          if (e.is_regular_file(ec) && dflash_gguf_fits(e.path(), n_embd, n_layer, n_vocab, arch, ver))
+            consider(e.path(), false);
       }
     }
     if (!best.empty()) {

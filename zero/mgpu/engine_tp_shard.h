@@ -254,7 +254,8 @@
     //  its attention has one kv-head, its Engram rows are read on the host; the MoE's sum goes to hco_, the block
     //  output its mixing adds to the streams, tp_moe_combine)
     const bool ds = hp.ds41 && moe;
-    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds) || (hp.hc && !fn) || hp.gemma || hp.qwen3)
+    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds) || (hp.hc && !fn) || hp.gemma ||
+        hp.qwen3 || hp.nanbeige)
       throw std::runtime_error("multi-GPU (--gpus) runs Qwen3.5 / 3.6 / 3.8 models (dense, the 35B-A3B MoE, Flash Next) and DeepSeek-V4.1 only for now (this is " +
                                hp.arch + ")");
     if (r < 0 || r >= N) throw std::runtime_error("tensor parallel: bad rank");

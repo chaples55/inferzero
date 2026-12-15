@@ -1567,6 +1567,7 @@ static void softcap(std::vector<float>& l) {
 }
 
 #include "ref_inkling2.h"  // (Inkling 2: inkling2_layers)
+#include "ref_nanbeige.h"  // (Nanbeige4.3: nanbeige_layers)
 
 // The output head on n rows of xs: the logits, soft-capped, V per row. Inkling 2's head has more rows than its
 // vocabulary (vocab_size, padded); llama.cpp drops the padding, and so does this. Other models: V = its rows, as is.
@@ -1655,7 +1656,8 @@ int main(int argc, char** argv) {
   if (A == "qwen4exp") qwen4exp_layers(toks, x);
   if (A == "deepseek41") deepseek41_layers(toks, x);
   if (ink) inkling2_layers(toks, x);  // (x: the output norm's result)
-  for (int il = 0; il < nl && A != "gemma4" && A != "qwen4exp" && A != "deepseek41" && !ink; ++il) {
+  if (A == "nanbeige") nanbeige_layers(toks, x);
+  for (int il = 0; il < nl && A != "gemma4" && A != "qwen4exp" && A != "deepseek41" && !ink && A != "nanbeige"; ++il) {
     const std::string p = "blk." + std::to_string(il) + ".";
     auto an = vecf(p + "attn_norm.weight");
     h = x;

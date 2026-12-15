@@ -157,7 +157,8 @@
     // Qwen's reasoning: presence_penalty 1.5 unless the request sets one (Qwen's recommendation for thinking, against
     // endless reasoning: the 35B once circled "Let's run." for 7,000 tokens without closing </think>); the answer and
     // its tool calls keep the request's value (0: code is not penalized for reusing its tokens)
-    const float think_pp = !gemma_ && !ink_ && !body["presence_penalty"].is_number() ? 1.5f : sp.presence_penalty;
+    const float think_pp =
+        !gemma_ && !ink_ && !nanbeige_ && !body["presence_penalty"].is_number() ? 1.5f : sp.presence_penalty;
     if (body["frequency_penalty"].is_number()) sp.frequency_penalty = (float)body["frequency_penalty"].as_number();
     if (body["repeat_penalty"].is_number()) sp.repeat_penalty = (float)body["repeat_penalty"].as_number();
     if (body["repeat_last_n"].is_number()) sp.repeat_last_n = (int)body["repeat_last_n"].as_clamped(64, -1, INT_MAX);
@@ -209,6 +210,7 @@
     try {
       prompt = raw_prompt ? body["__raw_prompt"].str()
                : ink_     ? inkling::render(messages, tools, ink_effort)
+               : nanbeige_ ? nanbeige::render(messages, tools, co)
                : jinja_   ? jinja_->render(rmsgs, tools, true, co.enable_thinking)
                           : render_qwen(messages, tools, co);
     } catch (const std::exception& e) {
