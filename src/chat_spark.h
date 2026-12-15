@@ -15,6 +15,11 @@ inline std::vector<chat::ToolCall> parse_tool_calls(const std::string& text, con
     if (end == std::string::npos) break;
     const std::string block = text.substr(pos + 11, end - (pos + 11));
     pos = end + 12;
+    if (block.find("<function=") != std::string::npos) {
+      auto qcs = chat::parse_tool_calls("<tool_call>" + block + "</tool_call>", tools);
+      for (auto& c : qcs) calls.push_back(std::move(c));
+      continue;
+    }
     const size_t first_k = block.find("<arg_key>");
     const std::string name = chat::trim(first_k == std::string::npos ? block : block.substr(0, first_k));
     if (name.empty()) continue;
