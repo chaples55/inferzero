@@ -802,13 +802,14 @@ __kernel void decode_w8_sb(__global const uchar* raw, int N, int K, __global con
   }
   const uchar* p = (const uchar*)sbu;
 #else
+#ifdef XCACHE
+  __global const uint* src = (__global const uint*)XROW(raw, xoff, xe0 + n / xn, 0, n % xn, s);
+#else
+  __global const uint* src = (__global const uint*)(raw + ((size_t)n * nsb + s) * BBP);
+#endif
+#if !((QT == Q4_K && !defined(W8_MINS)) || QT == Q6_K)
   uint sbu[BBP / 4];
   {
-#ifdef XCACHE
-    __global const uint* src = (__global const uint*)XROW(raw, xoff, xe0 + n / xn, 0, n % xn, s);
-#else
-    __global const uint* src = (__global const uint*)(raw + ((size_t)n * nsb + s) * BBP);
-#endif
 #pragma unroll
     for (int i = 0; i < BBP / 8; ++i) {
       const uint2 v = vload2(i, src);
@@ -818,10 +819,99 @@ __kernel void decode_w8_sb(__global const uchar* raw, int N, int K, __global con
   }
   const uchar* p = (const uchar*)sbu;
 #endif
+#endif
   __global uint* hd = wh + ((size_t)g * nsb + s) * HSTR * GL;
 #define W8_DST(ib) (wq + (((size_t)g * nsb + s) * 4 + (ib) / 2) * 16 * GL + ((ib) % 2) * 8 * GL + lane)
 #endif
-#if (QT == Q2_K || QT == Q4_K || QT == Q5_K) && !defined(W8_MINS)
+#if QT == Q4_K && !defined(W8_MINS) && !defined(W8_INLINE)
+  // Direct global-load Q4_K requantize: eliminates both sbu[36] and wv[8][8] (4096 B/thread private memory on Xe-HPG).
+  // Pass 1 reads only the 16-byte header (vload4) to find D; Pass 2 reads each 32-byte qs pair once (vload8) and writes
+  // bit-identical requantized int8 words and header.
+  const uint4 hdr = vload4(0, src);
+  const float d_sb = f16(hdr.x & 0xFFFFu), dm_sb = f16(hdr.x >> 16);
+  float fs[8], fm[8], am[8];
+  float D = 0.0f;
+#pragma unroll
+  for (int ib = 0; ib < 8; ++ib) {
+    const int sh8 = 8 * (ib & 3);
+    const uint b0 = (hdr.y >> sh8) & 0xFFu, b1 = (hdr.z >> sh8) & 0xFFu, b2 = (hdr.w >> sh8) & 0xFFu;
+    const int sc = ib < 4 ? (int)(b0 & 63u) : (int)((b2 & 0xFu) | ((b0 >> 6) << 4));
+    const int mn = ib < 4 ? (int)(b1 & 63u) : (int)((b2 >> 4) | ((b1 >> 6) << 4));
+    fs[ib] = d_sb * sc;
+    fm[ib] = dm_sb * mn;
+    am[ib] = fmax(fabs(fm[ib]), fabs(fs[ib] * 15.0f - fm[ib]));
+    D = fmax(D, am[ib]);
+  }
+  D /= 127.0f * 127.0f;
+  uint scw[4] = {0, 0, 0, 0};
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const uint8 qv = vload8(0, src + 4 + 8 * q);
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+      const int ib = 2 * q + b;
+      const int sh = 4 * b;
+      const int sq = D > 0.0f ? clamp((int)ceil(am[ib] / (127.0f * D) - 1e-4f), 1, 127) : 1;
+      scw[ib / 2] |= ((uint)sq | ((uint)sq << 8)) << (16 * (ib & 1));
+      const float step = D * sq;
+      const float inv = step > 0.0f ? 1.0f / step : 0.0f;
+      const float fs_ib = fs[ib], fm_ib = fm[ib];
+      W8_AS uint* dst = W8_DST(ib);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const uint wk = (qv[k] >> sh) & 0x0F0F0F0Fu;
+        uint o = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float v = fs_ib * (float)((wk >> (8 * j)) & 0xFF) - fm_ib;
+          o |= (uint)(clamp(convert_int_rte(v * inv), -127, 127) & 0xFF) << (8 * j);
+        }
+        dst[k * GL] = o;
+      }
+    }
+  }
+  hd[0 * GL + lane] = as_uint(D);
+  hd[1 * GL + lane] = 0u;
+#pragma unroll
+  for (int f = 0; f < 4; ++f) {
+    hd[(2 + f) * GL + lane] = scw[f];
+    hd[(6 + f) * GL + lane] = 0u;
+  }
+#elif QT == Q6_K && !defined(W8_INLINE)
+  // Direct global-load Q6_K decode: eliminates sbu[54] (6912 B/thread private memory on Xe-HPG).
+  // Reuses each H half (4x fewer loads) and each L half (2x fewer loads); scw is directly vload4(12, src).
+  const float d_sb = f16(src[52] & 0xFFFFu);
+  const uint4 scv = vload4(12, src);
+#pragma unroll
+  for (int nn = 0; nn < 2; ++nn) {
+    const uint8 H = vload8(0, src + 32 + 8 * nn);
+#pragma unroll
+    for (int p_ = 0; p_ < 2; ++p_) {
+      const uint8 L = vload8(0, src + 16 * nn + 8 * p_);
+#pragma unroll
+      for (int q_ = 0; q_ < 2; ++q_) {
+        const int quarter = 2 * q_ + p_;
+        const int ib = 4 * nn + quarter;
+        const int lsh = q_ ? 4 : 0, hsh = 2 * quarter;
+        W8_AS uint* dst = W8_DST(ib);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const uint lo = (L[k] >> lsh) & 0x0F0F0F0Fu;
+          const uint hi = ((H[k] >> hsh) & 0x03030303u) << 4;
+          dst[k * GL] = sub32_bytes(lo | hi);
+        }
+      }
+    }
+  }
+  hd[0 * GL + lane] = as_uint(d_sb);
+  hd[1 * GL + lane] = 0u;
+  hd[2 * GL + lane] = scv.x;
+  hd[3 * GL + lane] = scv.y;
+  hd[4 * GL + lane] = scv.z;
+  hd[5 * GL + lane] = scv.w;
+#pragma unroll
+  for (int f = 0; f < 4; ++f) hd[(6 + f) * GL + lane] = 0u;
+#elif (QT == Q2_K || QT == Q4_K || QT == Q5_K) && !defined(W8_MINS)
   // (-DW8_MINS, Flash Next's precise mode: these types too as their values, scales and mins below, for gemm.cl's
   //  variants 102 / 103 with the activations' per-16 sums)
   // Types with per-block mins (w = d*sc*q - dmin*m, q unsigned) are requantized to signed int8 so they can use

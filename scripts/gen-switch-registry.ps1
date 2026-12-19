@@ -86,7 +86,7 @@ $rules = @(
   @('^(GEMM_|IQ3S_TILE|RG_IMUL|W8_MINS|W8SB_|W8_RESIDENT|W8_PARTIAL_GB|WIDE_ROWS)', 'the prompt GEMMs', 'yes'),
   @('^(TIGHT_SMALL|NO_GU_FLT|NO_QKV_FLT|NO_QZ_FLT|NO_QZAB16|GPREP_GRF|CT$)', 'the prompt GEMMs', 'yes'),
   @('^(GEMV|GV|HEAD_Q)', 'the generation GEMVs and the head', 'yes'),
-  @('^(ATTN_|FA_|FAG_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV_V4R|ROPE_TAB)', 'attention', 'yes'),
+  @('^(ATTN_|DEC_FCOMB|FA_|FAG_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV_V4R|ROPE_TAB)', 'attention', 'yes'),
   @('^(GDN_|CONV_GRF)', 'DeltaNet', 'yes'),
   @('^(MOE_|TP_RG_GU|G4_RG_GU|G4_RTILE|NVFP4_FOLD)', 'the experts', 'yes'),
   @('^XHOST', 'the expert cache and its file', 'no'),
@@ -282,6 +282,12 @@ $overrides["HC_UP1_QUANT"] = "the default on Xe-LPG since 2026-12-19 (bit for bi
   "rows itself, one launch fewer a mixer; the laptop +1.8 % tg), =0 off; =1 elsewhere to try (the B70 / A770 to " +
   "measure), then the default where it wins"
 $overrides["GV_SGNMASK"] = "opt-in everywhere (bit for bit): the A770 / B70 / B60 to measure, then the default where it wins"
+$overrides["GV_Q6K_SG"] = ("opt-in everywhere (bit for bit: coalesced SIMD16 Q6_K decode in gemv_v / gemv_mt_v, " +
+  "-DQ6K_SG_VBLOCK): CT 106 A770 to measure on Nanbeige DFlash2 verify")
+$overrides["ATTN_FX_RT"] = ("opt-in override (4 or 8 rows/SG for attn_fx_x8; =4 selects 128-GRF mode for " +
+  "2x occupancy A/B on CT 106)")
+$overrides["DEC_FCOMB"] = ("opt-in everywhere (bit for bit: in-kernel last-split combine inside attn_decode, skips " +
+  "attn_combine launch and skips apart_ when ns==1): CT 106 A770 to verify bit-identity and measure")
 $overrides["PLE_WARM"] = "auto (2026-12-19): the PLE table read into the page cache after load where the RAM " +
   "free less the planned growth holds it (bit for bit); =1 always, =0 never"
 $overrides["MOE_W8_INLINE"] = "opt-in everywhere (bit for bit, kit C; the laptop slower): " +

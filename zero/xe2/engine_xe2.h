@@ -541,6 +541,56 @@
     const bool model = !hp.gemma && !hp.swa_rings && hd % 32 == 0 && hd <= 256 && !attn_q8_defs_.empty();
     return on && (cl_.xmx || (cl_.sg8 && attn_xemu())) && model;
   }
+  static int attnfx8_rt_env() {
+    static const int e = [] {
+      const char* s = getenv("ARC_ATTN_FX_RT");
+      if (!s) return 0;
+      const int v = atoi(s);
+      if (v == 4 || v == 8) return v;
+      zlog::eprintf("inferzero: ARC_ATTN_FX_RT=%d ignored (expected 4 or 8)\n", v);
+      return 0;
+    }();
+    return e;
+  }
+  static int attnfx8_def_int(const std::string& extra, const char* key) {
+    const std::string pat = std::string(key) + "=";
+    const size_t pos = extra.find(pat);
+    return pos != std::string::npos ? atoi(extra.c_str() + pos + pat.size()) : 0;
+  }
+  static int attnfx8_split_d(int hd, const std::string& extra) {
+    const int ovr = attnfx8_def_int(extra, "FX_SPLIT_D");
+    if (ovr == 1) return 1;
+    if (ovr == 2 && hd % 64 == 0) return 2;
+    return hd == 256 ? 2 : 1;
+  }
+  static int attnfx8_rt(int hd, int split_d, const std::string& extra) {
+    const int ovr = attnfx8_def_int(extra, "FX_RT_OVR");
+    if (ovr == 4 || ovr == 8) return ovr;
+    if (const int e = attnfx8_rt_env()) return e;
+    return (hd <= 128 || split_d == 2) ? 8 : 4;
+  }
+  // Effective (NT, NH) for attn_fx_x8: with FX_SPLIT_D=2 each (tg, hh) uses 2 sub-groups.
+  // Default cap is FX_NRG <= 8 (18 KB SLM -> 3 WGs/Xe-core); explicit WG/PLAN allows FX_NRG <= 16 (36 KB SLM).
+  void attnfx8_wg(int split_d, int& nt, int& nh) const {
+    nt = fx_nt_;
+    nh = fx_nh_;
+    if (split_d != 2) return;
+    const int hpg = hp.n_head / hp.n_head_kv;
+    static const bool user_wg = [] {
+      if (getenv("ARC_ATTN_FX_WG")) return true;
+      const char* p = getenv("ARC_ATTN_PLAN");
+      if (!p) return false;
+      const std::string s(p);
+      return s.find("nt=") != std::string::npos || s.find("nh=") != std::string::npos;
+    }();
+    const int nrg_cap = user_wg ? 16 : 8;
+    while (nh > 1 && nh > nrg_cap) {
+      int d = nh - 1;
+      while (hpg % d) --d;
+      nh = d;
+    }
+    if (nt * nh > nrg_cap) nt = std::max(1, nrg_cap / nh);
+  }
   std::string attnfx_defs() const {
     const int hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256, hpg = hp.n_head / hp.n_head_kv;
     // (the prefetch, its distance, the register file and the query's reads: the attention plan's since 2026-12-05,
@@ -560,14 +610,27 @@
     //  529 tok/s with the 128-register file alone, the deeper prefetch adding 0.3 %; every form passed the start
     //  check. ARC_ATTN_FX_GRF=256 the former form there, =128 on any GPU. The B-series keep 256 until they measure it.
     //  The kind's entry since 2026-12-05: zero/gemm/kind_defaults.h KindAttn fx_grf128)
-    const bool grf128 = ap.fx_grf128;
+    int nt = fx_nt_, nh = fx_nh_;
+    std::string x8_opts;
+    bool grf128 = ap.fx_grf128;
+    if (cl_.sg8) {
+      const int split_d = attnfx8_split_d(hd, extra);
+      const int rt = attnfx8_rt(hd, split_d, extra);
+      attnfx8_wg(split_d, nt, nh);
+      if (split_d == 2 && extra.find("FX_SPLIT_D") == std::string::npos) x8_opts += " -DFX_SPLIT_D=2";
+      if (extra.find("FX_RT_OVR") == std::string::npos && attnfx8_rt_env())
+        x8_opts += " -DFX_RT_OVR=" + std::to_string(rt);
+      // ARC_ATTN_FX_RT=4 targets 128-GRF (2x occupancy) unless ARC_ATTN_FX_GRF=256 is explicitly requested.
+      static const bool grf256_req = getenv("ARC_ATTN_FX_GRF") && std::string(getenv("ARC_ATTN_FX_GRF")) == "256";
+      if (rt == 4 && !grf256_req) grf128 = true;
+    }
     const std::string pfd = (pf ? " -DFX_PF" : "") + (pfd_n != 1 ? " -DFX_PFD=" + std::to_string(pfd_n) : std::string());
     // (ARC_ATTN_FX_QRE=0 / 1, 2026-12-04: the query read again each span, -DFX_QRE; the default per GPU kind, the
     //  kind's entry (fx_qre: its measurements in the note on attn_fx's re-read query above). Not added twice when
     //  ARC_ATTN_FX_DEFS already names it)
     const bool qre = ap.fx_qre && extra.find("FX_QRE") == std::string::npos;
     return std::string(grf128 ? "" : "-cl-intel-256-GRF-per-thread ") + "-DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
-           " -DNT=" + std::to_string(fx_nt_) + " -DNH=" + std::to_string(fx_nh_) + pfd + (qre ? " -DFX_QRE" : "") +
+           " -DNT=" + std::to_string(nt) + " -DNH=" + std::to_string(nh) + x8_opts + pfd + (qre ? " -DFX_QRE" : "") +
            (cl_.sg8 && attn_xemu() ? " -DATTN_XMX_EMU" : "") + extra +
            v4r_opt();  // (ARC_KV_V4R: V's 4-bit blocks, as attn_q8's options say; the start check below reads them too)
   }
@@ -592,21 +655,32 @@
       const double d = nocheck ? 0.0 : attnfx_check();
       it = known.emplace(key, d).first;
       if (d >= 0) {
-        const int rt = cl_.sg8 ? ((hp.qwen3 ? hp.head_dim : 256) <= 128 ? 8 : 4) : 8;
-        zlog::eprintf("inferzero: prompt attention as flash attention on XMX (%s, %d x %d tokens x %d heads "
+        const char* xd = getenv("ARC_ATTN_FX_DEFS");
+        const std::string extra = xd ? std::string(" ") + xd : std::string();
+        const int hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256;
+        const int split_d = cl_.sg8 ? attnfx8_split_d(hd, extra) : 1;
+        const int rt = cl_.sg8 ? attnfx8_rt(hd, split_d, extra) : 8;
+        int e_nt = nt, e_nh = nh;
+        if (cl_.sg8) attnfx8_wg(split_d, e_nt, e_nh);
+        zlog::eprintf("inferzero: prompt attention as flash attention on XMX (%s, %d x %d tokens x %d heads%s "
                       "a work-group; against attn_q8: max difference %.1e of the output range)\n",
-                      attnfx_name(), nt, rt, nh, d);
+                      attnfx_name(), e_nt, rt, e_nh, split_d > 1 ? " x 2 split-D" : "", d);
       }
     }
     if (it->second >= 0) k_attn_fx_ = kernel(attnfx_which(), attnfx_defs(), attnfx_name());
   }
   // gws / lws of attn_fx / attn_fx_x8 for T tokens and nkv KV heads (q_sparse: always 16-lane attn_fxq)
   void attnfx_grid(int T, int nkv, size_t gws[2], size_t lws[2], bool q_sparse = false) const {
-    const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256;
+    const int hpg = hp.n_head / hp.n_head_kv, hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256;
     const bool x8 = !q_sparse && cl_.sg8;
-    const int sg = x8 ? 8 : 16, rt = x8 ? (hd <= 128 ? 8 : 4) : 8;
-    const int tq = rt * fx_nt_, lsz = sg * fx_nt_ * fx_nh_;
-    gws[0] = (size_t)(T + tq - 1) / tq * lsz, gws[1] = (size_t)nkv * (hpg / fx_nh_);
+    const char* xd = x8 ? getenv("ARC_ATTN_FX_DEFS") : nullptr;
+    const std::string extra = xd ? std::string(" ") + xd : std::string();
+    const int split_d = x8 ? attnfx8_split_d(hd, extra) : 1;
+    const int sg = x8 ? 8 : 16, rt = x8 ? attnfx8_rt(hd, split_d, extra) : 8;
+    int nt = fx_nt_, nh = fx_nh_;
+    if (x8) attnfx8_wg(split_d, nt, nh);
+    const int tq = rt * nt, lsz = sg * nt * nh * split_d;
+    gws[0] = (size_t)(T + tq - 1) / tq * lsz, gws[1] = (size_t)nkv * (hpg / nh);
     lws[0] = (size_t)lsz, lws[1] = 1;
   }
   // ---- attn_fxq (2026-12-16; zero/kernels/attn_fxq.cl): attn_fx with QSA's masks, for the prompt chunks of Qwen4 /

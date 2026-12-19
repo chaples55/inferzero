@@ -563,6 +563,11 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
   m.head = &w == &lm_head_;  // (its softcap in the epilogue, head_defs)
 }
 
+static const std::string& q6k_sg_def(const GpuWeight& w, bool vk) {
+  static const bool on = getenv("ARC_GV_Q6K_SG") && atoi(getenv("ARC_GV_Q6K_SG")) != 0;
+  static const std::string yes = " -DQ6K_SG_VBLOCK", no;
+  return on && vk && w.type == GGML_Q6_K ? yes : no;
+}
 // the one-token kernel's options for w and its plan g (mm_gemv; gemv_g3 adds -DG3 to the same: the same arithmetic)
 std::string gemv1_defs(const GpuWeight& w, const gemm::GemvParams& g) {
   const int fz = g.fused ? 1 : 0;
@@ -587,7 +592,8 @@ std::string gemv1_defs(const GpuWeight& w, const gemm::GemvParams& g) {
                            std::to_string(w.type) + " -DGROWS=" + std::to_string(grows) + head_defs(g.head) + am_def +
                            probe_def + split_def + (g.fused ? " -DQ2F" + q2_defs_ : std::string()) +
                            (wide ? " -DGEMV_WIDE=" + std::to_string(wide) : gemv_pf_def(g.pf)) + iq3t_def(w) +
-                           gv_words_def(w) + gv_mask_def(w, vk) + gv_sgn_def() + (fz ? std::string() : gv_deep_def(w, vk));
+                           gv_words_def(w) + gv_mask_def(w, vk) + gv_sgn_def() + q6k_sg_def(w, vk) +
+                           (fz ? std::string() : gv_deep_def(w, vk));
   return defs;
 }
 // the one-token GEMV (gemv / gemv_v; a matrix in host memory the CPU does not take: the GEMV in pieces)
@@ -695,7 +701,7 @@ void mm_gemv_mt(const char* name, const GpuWeight& w, const gemm::GemvMtParams& 
                                      std::to_string(w.type) + " -DGROWS=" + std::to_string(gr) + " -DTB=" +
                                      std::to_string(m.tb) + head_defs(m.head) +
                                      (fuse ? " -DQ2F" + q2_defs_ : std::string()) + iq3t_def(w) + gv_mask_def(w, vk) +
-                                     gv_sgn_def(),
+                                     gv_sgn_def() + q6k_sg_def(w, vk),
                        vk ? "gemv_mt_v" : "gemv_mt");
   q2_fused_ = fuse;
   int N = w.N, K = w.K, M = Mp, T = cur_T_;

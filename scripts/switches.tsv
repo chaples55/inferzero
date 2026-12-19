@@ -19,6 +19,7 @@ ARC_ATTN_FX_GRF	attention	yes	kind	catalog + tuner
 ARC_ATTN_FX_PF	attention	yes	kind	catalog + tuner
 ARC_ATTN_FX_PFD	attention	yes	kind	catalog + tuner
 ARC_ATTN_FX_QRE	attention	yes	kind	catalog + tuner
+ARC_ATTN_FX_RT	attention	yes	none	opt-in override (4 or 8 rows/SG for attn_fx_x8; =4 selects 128-GRF mode for 2x occupancy A/B on CT 106)
 ARC_ATTN_FX_WG	attention	yes	kind	alias of ARC_ATTN_PLAN's nt= / nh= (a one-line note); retire after a release
 ARC_ATTN_PLAN	attention	yes	sweep,kind,userdoc	catalog + tuner: the attention plan by hand (route,key=value; zero/gemm/attn_plan.h)
 ARC_ATTN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
@@ -41,6 +42,7 @@ ARC_DBG_PLE	logs, profiles and the KL tools	no	kind	stays hidden: test / log / p
 ARC_DBG_QSA	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
 ARC_DEBUG_JSON	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DEBUG_TOOLFIX	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_DEC_FCOMB	attention	yes	none	opt-in everywhere (bit for bit: in-kernel last-split combine inside attn_decode, skips attn_combine launch and skips apart_ when ns==1): CT 106 A770 to verify bit-identity and measure
 ARC_DFL_CPU	drafting	no	none	decide: named nowhere
 ARC_DFL_GAPMAX	drafting	no	none	registry row
 ARC_DFL_MIN	drafting	no	docs	registry row
@@ -180,6 +182,7 @@ ARC_GV_DEEP	the generation GEMVs and the head	yes	kind	opt-in everywhere (bit fo
 ARC_GV_IQ3S	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GV_K4	the generation GEMVs and the head	yes	docs	catalog + tuner
 ARC_GV_PROBE	tests	no	kind	stays hidden: test / log / profile
+ARC_GV_Q6K_SG	the generation GEMVs and the head	yes	none	opt-in everywhere (bit for bit: coalesced SIMD16 Q6_K decode in gemv_v / gemv_mt_v, -DQ6K_SG_VBLOCK): CT 106 A770 to measure on Nanbeige DFlash2 verify
 ARC_GV_SGNMASK	the generation GEMVs and the head	yes	kind	opt-in everywhere (bit for bit): the A770 / B70 / B60 to measure, then the default where it wins
 ARC_GV_SGNPOP	the generation GEMVs and the head	yes	kind	catalog + tuner
 ARC_GV_SMALL	the generation GEMVs and the head	yes	docs	catalog + tuner
