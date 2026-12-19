@@ -1163,7 +1163,7 @@
     return n;
   }
   mutable int dfl_vocab_file_ok_ = -1;  // (-1 unknown, 0 missing, 1 present)
-  // ARC_DFL_VOCAB=N: reduced draft head vocabulary for DFlash2 (default 65536 on discrete GPUs with n_vocab > 65536
+  // ARC_DFL_VOCAB=N: reduced draft head vocabulary for DFlash2 (default 32768 on discrete GPUs with n_vocab > 65536
   // when scripts/draft-vocab/vocab-<V>.txt exists, else 0 = full head). Explicit ARC_DFL_VOCAB=N is always honored.
   // Verification always uses the full lm_head_, so greedy text stays bit-for-bit identical.
   static int dfl_vocab_var() {
@@ -1175,7 +1175,7 @@
     if (v >= 0) return v;
     if (zrt::integrated() || hp.n_vocab <= 65536) return 0;
     if (dfl_vocab_file_ok_ < 0) dfl_vocab_file_ok_ = draft_vocab_file(hp.n_vocab).empty() ? 0 : 1;
-    return dfl_vocab_file_ok_ ? 65536 : 0;
+    return dfl_vocab_file_ok_ ? 32768 : 0;
   }
   bool dfl_head_on() const { return dfl_vocab_env() > 0 && draft_head_on(); }
   // (this engine's: EngineOptions::mtp_vocab when a model-list variant set it, else the environment's, else the
