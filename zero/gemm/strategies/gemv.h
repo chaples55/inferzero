@@ -101,8 +101,8 @@ std::string gv_mask_def(const GpuWeight& w, bool vk) const {
 // one-token GEMVs (#121): gemv_v has no reads ahead at all, so its gate kept ~200 bytes a sub-group in flight. Not the
 // fused two-pass GEMV (its form spilled even with 256 registers on mtl-h / dg2-g10 at 16). 256 registers where the
 // 128 form spills (plan_gemv)
-// ARC_GEMV_V_DEEP=0 / 1 / D (2..16): software load-ahead ring for Q6_K, IQ4_XS and Q4_0 in gemv_v (default 2 on
-// Kind::XeHPG / Arc A770 at 256 GRFs, 0 elsewhere). Bit-identical.
+// ARC_GEMV_V_DEEP=0 / 1 / D (2..16): opt-in software load-ahead ring for Q6_K, IQ4_XS and Q4_0 in gemv_v (default 0:
+// 256 GRFs halved EU occupancy on A770 Qwen3.5-9B, lm_head 295 -> 347 ms, tg128 51.74 -> 50.40 t/s). Bit-identical.
 int gv_deep(const GpuWeight& w, bool vk) const {  // (the ring's depth for this weight's gemv_v, 0 none)
   if (!vk) return 0;
   if (w.type == GGML_IQ3_XXS) {
@@ -110,11 +110,11 @@ int gv_deep(const GpuWeight& w, bool vk) const {  // (the ring's depth for this 
     return d >= 2 ? std::min(d, 16) : 0;
   }
   if (w.type == GGML_Q6_K || w.type == GGML_IQ4_XS || w.type == GGML_Q4_0) {
-    static const int env = getenv("ARC_GEMV_V_DEEP") ? atoi(getenv("ARC_GEMV_V_DEEP")) : -1;
+    static const int env = getenv("ARC_GEMV_V_DEEP") ? atoi(getenv("ARC_GEMV_V_DEEP")) : 0;
     if (env == 0) return 0;
     if (env == 1) return 2;
     if (env >= 2) return std::min(env, 16);
-    return gemm_kind() == gemm::Kind::XeHPG ? 2 : 0;
+    return 0;
   }
   return 0;
 }

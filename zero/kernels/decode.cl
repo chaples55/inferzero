@@ -2358,7 +2358,7 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
       gv_dec(cur, kt, lane, w, &d, &sc0, &sc1);
       dmin = 0.0f, mn0 = mn1 = 0;
       (void)s;
-#elif QT == Q6_K
+#elif QT == Q6_K && defined(Q6K_SG_VBLOCK)
       const int row = min(r0 + r, N - 1);
       vblock_q6k_sg(raw + ((size_t)row * nsb + s) * BBP, lane, w, &d, &sc0, &sc1);
       dmin = 0.0f, mn0 = mn1 = 0;
@@ -2494,7 +2494,7 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
     int s0r[GROWS], s1r[GROWS];
 #pragma unroll
     for (int r = 0; r < GROWS; ++r) {
-#if QT == Q6_K
+#if QT == Q6_K && defined(Q6K_SG_VBLOCK)
       vblock_q6k_sg(rp[r] + (size_t)s * BBP, lane, w[r], &dr[r], &s0r[r], &s1r[r]);
 #else
       float dmin;
