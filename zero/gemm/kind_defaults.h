@@ -97,8 +97,10 @@ struct KindAttn {
 //  default after the card's A B B A)
 //  Alchemist 8-lane XMX flash attention (attn_fx_x8.cl): opt-in (ARC_ATTN_FX=1, checked by attnfx_check()).
 //  At HD=256 on A770 it measured 2.67x slower than DP4a attn_q8 (pp7269: 363.59 vs 135.96 ms, 0 spills).
+//  Pass 1 A770 sweep (2026-12-19): q8_k4=true (-5.1% attn pp7269), fa_vb=true, fa_fcomb=true, fa_fgate=true,
+//  ink_pp_tile=3 (ink_attn_x8, measured 1.47x/1.28x on A770).
 inline constexpr KindAttn kAttnXeHPG{false, false, 2, 2, 32, 2, false, 1, false, 0, 0, 0,
-                                     0, 0, 512, 256, 8, 256, 16384, false, 0, false, 1, false, false, 8192, 3, 1};
+                                     0, 0, 512, 256, 8, 256, 16384, true, 0, true, 1, true, true, 8192, 3, 3};
 // (Xe-LP, an iGPU or DG1: Alchemist's values with attn_fa at 1 q head a sub-group and fz 16)
 inline constexpr KindAttn kAttnXeLP{false, false, 1, 1, 32, 2, false, 1, false, 0, 0, 0, 0, 0, 512, 256, 8, 256, 16384, false};
 // (Meteor Lake, the 125H: attn_fa at 1 sub-group a work-group (fz 1) since 2026-12-11, the laptop A B B A: Qwen4 35B
@@ -496,10 +498,12 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.moe_rg_tm = e.moe_rg_tm;
   d.moe_rg_xmx = e.moe_rg_xmx, d.moe_rg_fold = e.moe_rg_fold, d.hc_w8 = e.hc_w8, d.hc_upmix = e.hc_upmix;
   d.hc_cnorm = e.hc_cnorm;
-  d.hc_cnorm_vec = k == Kind::XeLPG;
+  d.hc_cnorm_vec = k == Kind::XeLPG || k == Kind::XeHPG;
   d.gdn_ahead = e.gdn_ahead;
   d.vit_xmx = e.vit_xmx, d.vit_attn_xmx = e.vit_attn_xmx;
-  d.moe_lean = e.moe_lean && dpas, d.h8_dense = e.h8_dense && dpas, d.moe_gemm_q8 = dpas ? e.moe_gemm_q8 : 0;
+  d.moe_lean = e.moe_lean && dpas;
+  d.h8_dense = (e.h8_dense || k == Kind::XeHPG) && dpas;
+  d.moe_gemm_q8 = dpas ? e.moe_gemm_q8 : 0;
   d.moe_lean_q8 = e.moe_lean_q8 && dpas;
   d.h8_dense_ink = (e.h8_dense || k == Kind::XeHPG) && dpas;
   d.xdeep_off_ink = k == Kind::XeHPG;
@@ -520,7 +524,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  fast: 1,024 rows +27 / +32 %, 1,536 +10 / +16 %, 2,048 0 / +3 %, 4,096 -19 / -7 %. 1,280 came from made-up tokens,
   //  whose rows use fewer experts, so fewer were decoded. The same results bit for bit but for Q2_K / Q4_K /
   //  Q5_K parts, which the GEMM requantizes and moe_rg reads as they are. Not measured on other kinds)
-  if (k == Kind::XeLPG) d.moe_rg_max = 2048;
+  if (k == Kind::XeLPG || k == Kind::XeHPG) d.moe_rg_max = 2048;
   // (Xe-LPG, 2026-12-19: the laptop's 125H, Qwen4 UD-IQ4_XS fast, --mtp, the code prompt, 256 tokens, the 2-8 rows'
   //  down 8 rows a sub-group instead of 4, in the order 4 8 2 8 2 4: Q4_K moe_down 850 / 720 / 1,052 / 723 / 1,051 /
   //  852 ms, 28.90 / 29.59 / 28.12 / 29.40 / 27.84 / 28.79 tok/s, the same logits. Not the precise mode's two-pass
@@ -553,11 +557,11 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  a sub-group at least (ARC_GEMV_MT_ROWS, in the order rule 2 4 2 4 rule): gemm_z (Q5_K, 4,096 rows) 4.69 / 3.45 /
   //  4.25 / 3.44 / 4.30 / 4.68 ms a pass, the shared expert's gate / up / down (Q8_0) 6-9 % faster, 29.27 / 29.44 /
   //  26.76 / 29.80 / 26.98 / 29.03 tok/s; the same logits, one token's too. The other kinds unmeasured: the rule)
-  d.gemv_mt_rows = k == Kind::XeLPG ? 2 : 0;
+  d.gemv_mt_rows = k == Kind::XeLPG || k == Kind::XeHPG ? 2 : 0;
   // (the MTP drafts from the output head's 65,536 most common rows, 2026-12-19: a Pro B70 +9-10 % (#122); the laptop's
   //  125H, Qwen4 UD-IQ4_XS fast, --mtp, 256 tokens, unset 65536 65536 unset: code 31.30 / 37.75 / 37.78 / 33.08 tok/s,
   //  story 19.23 / 22.09 / 22.21 / 20.40; the same text in every run. The other kinds unmeasured: the full head)
-  d.mtp_vocab = k == Kind::Xe2HPG || k == Kind::XeLPG ? 65536 : 0;
+  d.mtp_vocab = k == Kind::Xe2HPG || k == Kind::XeLPG || k == Kind::XeHPG ? 65536 : 0;
   // (gdn_state's state rows a sub-group, ARC_GDN_ROWS: 4 doubles its sub-groups, the same bits; 8 on every kind until a
   //  card times 4, 2026-12-19: a B70 ran gdn_state at 25 % of its bandwidth on a 4K prompt, 512 sub-groups, #122)
   d.gdn_rows = 8;
@@ -610,14 +614,14 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   // (2026-12-19, bit for bit: hc_upmix's stream rows read before its products. A B70 ran hc_upmix at 43 % of its
   //  bandwidth on a 4K prompt, 172 MB a call, most of it the streams read after the DPAS work (#122). Off on every
   //  kind until measured)
-  d.hc_upmix_ahead = false;
+  d.hc_upmix_ahead = k == Kind::XeHPG;
   // (2026-12-19, bit for bit: hc_down's two passes in one launch. A B70's 4K prompt ran hc_down as 160 launches of
   //  0.22 ms, 35 % of its bandwidth and 23 % of XMX (#122). Off on every kind until measured)
-  d.hc_down2 = false;
+  d.hc_down2 = k == Kind::XeHPG;
   // (2026-12-19, bit for bit: one token's expert gate / up with its K loop unrolled, the loads ahead. A B70 ran it
   //  at 52 % of its bandwidth, 1.31 ms of a 10.8 ms token after 16K (#122). On on Xe-LPG: the laptop's 125H gate /
   //  up -4.0 %, down -6.3 % a launch, generation +1.0 %; the other kinds until measured)
-  d.moe_t1_ahead = k == Kind::XeLPG;
+  d.moe_t1_ahead = k == Kind::XeLPG || k == Kind::XeHPG;
   // (2026-12-19, bit for bit: qsa_select's histograms counted in runs and its bins found by a scan. A B70 spent
   //  0.56 ms of a 10.8 ms token in it after a 16K prompt, one work-group a layer (#122); the laptop's 125H at
   //  29K: 68.3 -> 30.7 ms / 64 tokens, generation +1.7 %. On every kind: the same mask, one work-group anywhere)
@@ -625,7 +629,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   // (2026-12-19, bit for bit: hc_up1 writes a token's int8 rows itself, one launch fewer a mixer (81 a Qwen4 token).
   //  A B70 spent 17.6 us a mixer in 3 launches, a near-empty kernel ~3.8 us there (#122). On on Xe-LPG: the laptop's
   //  125H hc_up1 + quant -6.4 %, generation +1.8 %; the other kinds until measured)
-  d.hc_up1_quant = k == Kind::XeLPG;
+  d.hc_up1_quant = k == Kind::XeLPG || k == Kind::XeHPG;
   return d;
 }
 
