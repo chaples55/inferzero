@@ -473,62 +473,129 @@ __kernel void spark_gate_quant(__global const float* o, __global const float* ga
 // quantization, one launch instead of two or three (the values as zero/kernels/whisper.cl wh_bias_res /
 // wh_layernorm / wh_bias_gelu compute them, quantized as swiglu_quant does; no f32 copy written in between)
 // with_res: x[m] += y[m] + rb first (the residual after a projection; rows < M_valid); then the LayerNorm (eps 1e-5,
-// g, b) of row m, quantized; rows >= M_valid quantize as zeros. grid (256, Mp), local (256, 1).
+// g, b) of row m, quantized; rows >= M_valid quantize as zeros. grid (local_x, Mp), local (local_x, 1) with
+// local_x a multiple of 16 (e.g. 128 for D<=2048, 256 otherwise).
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void wh_ln_quant(__global float* x, __global const float* y, __global const half* rb, int with_res, int D,
                           int M, int M_valid, __global const half* g, __global const half* b, __global char* aq,
                           __global float* asc, __global ushort* absum, int act32) {
-  const int m = get_group_id(1), l = get_local_id(0), lane = get_sub_group_local_id();
+  const int m = get_group_id(1), sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const int nsg = get_num_sub_groups(), nsb = D / 256;
   const bool valid = m < M_valid;
   __global float* r = x + (size_t)m * D;
-  __local float red[256];
-  float mu = 0.0f, inv = 0.0f;
-  if (valid) {  // (the work-group's own row: the branch is the same for all of it)
-    if (with_res) {
-      __global const float* yr = y + (size_t)m * D;
-      for (int i = l; i < D; i += 256) r[i] += yr[i] + vload_half(i, rb);
-      barrier(CLK_GLOBAL_MEM_FENCE);
-    }
-    float s = 0.0f;
-    for (int i = l; i < D; i += 256) s += r[i];
-    red[l] = s;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int k = 128; k > 0; k >>= 1) {
-      if (l < k) red[l] += red[l + k];
-      barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    mu = red[0] / D;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float q = 0.0f;
-    for (int i = l; i < D; i += 256) { const float d = r[i] - mu; q += d * d; }
-    red[l] = q;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int k = 128; k > 0; k >>= 1) {
-      if (l < k) red[l] += red[l + k];
-      barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    inv = rsqrt(red[0] / D + 1e-5f);
-  }
-  for (int s = get_sub_group_id(); s < D / 256; s += get_num_sub_groups()) {
-    const int base = s * 256 + 16 * lane;
+  if (nsb <= nsg) {
+    // Fast single-pass path: each active sub-group holds its entire 256-element superblock in registers.
     float v[16];
+    float s = 0.0f;
+    if (valid && sg < nsb) {
+      const int base = sg * 256 + 16 * lane;
+      const float16 xa = vload16(0, r + base);
+      float16 rv = xa;
+      if (with_res) {
+        const float16 ya = vload16(0, y + (size_t)m * D + base);
+        const float16 rba = vload_half16(0, rb + base);
+        rv = xa + ya + rba;
+        vstore16(rv, 0, r + base);
+      }
+      const float xv[16] = {rv.s0, rv.s1, rv.s2, rv.s3, rv.s4, rv.s5, rv.s6, rv.s7,
+                            rv.s8, rv.s9, rv.sa, rv.sb, rv.sc, rv.sd, rv.se, rv.sf};
 #pragma unroll
-    for (int i = 0; i < 16; ++i) v[i] = valid ? (r[base + i] - mu) * inv * vload_half(base + i, g) + vload_half(base + i, b) : 0.0f;
-    quant_store16(v, s, m, M, D, aq, asc, absum, act32);
+      for (int i = 0; i < 16; ++i) { v[i] = xv[i]; s += xv[i]; }
+    }
+    const float mu = work_group_reduce_add(s) / (float)D;
+    float q = 0.0f;
+    if (valid && sg < nsb) {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) { const float d = v[i] - mu; v[i] = d; q += d * d; }
+    }
+    const float inv = rsqrt(work_group_reduce_add(q) / (float)D + 1e-5f);
+    if (sg < nsb) {
+      if (valid) {
+        const int base = sg * 256 + 16 * lane;
+        const float16 gv = vload_half16(0, g + base);
+        const float16 bv = vload_half16(0, b + base);
+        const float ga[16] = {gv.s0, gv.s1, gv.s2, gv.s3, gv.s4, gv.s5, gv.s6, gv.s7,
+                              gv.s8, gv.s9, gv.sa, gv.sb, gv.sc, gv.sd, gv.se, gv.sf};
+        const float ba[16] = {bv.s0, bv.s1, bv.s2, bv.s3, bv.s4, bv.s5, bv.s6, bv.s7,
+                              bv.s8, bv.s9, bv.sa, bv.sb, bv.sc, bv.sd, bv.se, bv.sf};
+#pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = v[i] * inv * ga[i] + ba[i];
+      } else {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = 0.0f;
+      }
+      quant_store16(v, sg, m, M, D, aq, asc, absum, act32);
+    }
+    return;
+  }
+  const int l = get_local_id(0), lsz = get_local_size(0), d4 = D >> 2;
+  float mu = 0.0f, inv = 0.0f;
+  if (valid && with_res) {
+    __global const float* yr = y + (size_t)m * D;
+    for (int i = l; i < d4; i += lsz) vstore4(vload4(i, r) + vload4(i, yr) + vload_half4(i, rb), i, r);
+    barrier(CLK_GLOBAL_MEM_FENCE);
+  }
+  float s = 0.0f;
+  if (valid)
+    for (int i = l; i < d4; i += lsz) {
+      const float4 rv = vload4(i, r);
+      s += rv.s0 + rv.s1 + rv.s2 + rv.s3;
+    }
+  mu = work_group_reduce_add(s) / (float)D;
+  float q = 0.0f;
+  if (valid)
+    for (int i = l; i < d4; i += lsz) {
+      const float4 d = vload4(i, r) - mu;
+      q += dot(d, d);
+    }
+  inv = rsqrt(work_group_reduce_add(q) / (float)D + 1e-5f);
+  for (int sc = sg; sc < nsb; sc += nsg) {
+    const int base = sc * 256 + 16 * lane;
+    float v[16];
+    if (valid) {
+      const float16 rv = vload16(0, r + base);
+      const float16 gv = vload_half16(0, g + base);
+      const float16 bv = vload_half16(0, b + base);
+      const float ra[16] = {rv.s0, rv.s1, rv.s2, rv.s3, rv.s4, rv.s5, rv.s6, rv.s7,
+                            rv.s8, rv.s9, rv.sa, rv.sb, rv.sc, rv.sd, rv.se, rv.sf};
+      const float ga[16] = {gv.s0, gv.s1, gv.s2, gv.s3, gv.s4, gv.s5, gv.s6, gv.s7,
+                            gv.s8, gv.s9, gv.sa, gv.sb, gv.sc, gv.sd, gv.se, gv.sf};
+      const float ba[16] = {bv.s0, bv.s1, bv.s2, bv.s3, bv.s4, bv.s5, bv.s6, bv.s7,
+                            bv.s8, bv.s9, bv.sa, bv.sb, bv.sc, bv.sd, bv.se, bv.sf};
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = (ra[i] - mu) * inv * ga[i] + ba[i];
+    } else {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = 0.0f;
+    }
+    quant_store16(v, sc, m, M, D, aq, asc, absum, act32);
   }
 }
-// gelu(ff[m] + b) quantized (the FFN's hidden rows); rows >= M_valid as zeros. grid (256, Mp), local (256, 1).
+// gelu(ff[m] + b) quantized (the FFN's hidden rows); rows >= M_valid as zeros.
+// Superblocks are distributed across get_num_groups(0) * get_num_sub_groups() just like swiglu_quant.
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void wh_gelu_quant(__global const float* ff, int F, __global const half* b, int M, int M_valid,
                             __global char* aq, __global float* asc, __global ushort* absum, int act32) {
   const int m = get_group_id(1), lane = get_sub_group_local_id();
   const bool valid = m < M_valid;
   __global const float* fr = ff + (size_t)m * F;
-  for (int s = get_sub_group_id(); s < F / 256; s += get_num_sub_groups()) {
+  const int nsg = get_num_groups(0) * get_num_sub_groups();
+  for (int s = get_group_id(0) * get_num_sub_groups() + get_sub_group_id(); s < F / 256; s += nsg) {
     const int base = s * 256 + 16 * lane;
     float v[16];
+    if (!valid) {
 #pragma unroll
-    for (int i = 0; i < 16; ++i) v[i] = valid ? wh_gelu_erf(fr[base + i] + vload_half(base + i, b)) : 0.0f;
+      for (int i = 0; i < 16; ++i) v[i] = 0.0f;
+    } else {
+      const float16 fv = vload16(0, fr + base);
+      const float16 bv = vload_half16(0, b + base);
+      const float fa[16] = {fv.s0, fv.s1, fv.s2, fv.s3, fv.s4, fv.s5, fv.s6, fv.s7,
+                            fv.s8, fv.s9, fv.sa, fv.sb, fv.sc, fv.sd, fv.se, fv.sf};
+      const float ba[16] = {bv.s0, bv.s1, bv.s2, bv.s3, bv.s4, bv.s5, bv.s6, bv.s7,
+                            bv.s8, bv.s9, bv.sa, bv.sb, bv.sc, bv.sd, bv.se, bv.sf};
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = wh_gelu_erf(fa[i] + ba[i]);
+    }
     quant_store16(v, s, m, M, F, aq, asc, absum, act32);
   }
 }

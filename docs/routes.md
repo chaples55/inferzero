@@ -269,6 +269,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `whisper.cl` | `wh_qkv_split` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
 | `whisper.cl` | `wh_self_attn` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
 | `whisper_x8.cl` | `whisper_attn_x8` | Phase 3: encoders | Whisper encoder self-attention on 8-lane FP16 XMX (`ARC_WH_XMX`) | contributor with Whisper on A770 / 8-lane XMX | new default (self-tested) |
+| `whisper_x8.cl` | `whisper_attn_x8_qkv` | Phase 3: encoders | Fused QKV bias/scale/layout + Whisper encoder self-attention on 8-lane FP16 XMX (`ARC_WH_XMX`) | contributor with Whisper on A770 / 8-lane XMX | new default (self-tested) |
 | `whisper_x8.cl` | `whisper_x8_gemm` | Phase 3: encoders | Whisper encoder Q8_0 GEMM on 8-lane INT8 XMX (`ARC_WH_XMX`) | contributor with Whisper on A770 / 8-lane XMX | new default (self-tested) |
 | `engine_hostcpu.h (CPU)` | `host_cpu_gemv` | Phase 2 | the `host_cpu` strategy: one token's GEMV of a matrix kept in host memory, computed by the CPU (`ARC_HOST_CPU`, the discrete default) | golden with host weights (`ARC_HOST_WEIGHTS_GB`), gemm_check | old default |
 | `engine_npu.h (NPU)` | `npu_gemma_ffn` | Phase 3: Gemma 4 | the `npu` strategy for Gemma 4's FFN | laptop (Meteor Lake NPU), golden Gemma 4 with the NPU on | old default |
