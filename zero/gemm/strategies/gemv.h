@@ -307,7 +307,8 @@ int gemv1_rows(const GpuWeight& w, bool& vk) const {
 bool gemv_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C, int ldc = 0,
              const std::source_location plan_loc = std::source_location::current()) {
   const PlanScope plan_scope(this, &g, plan_loc);  // (ARC_GEMM_PLAN=1: the gate's weight stands for both)
-  static const bool on = getenv("ARC_GEMV_GU") && atoi(getenv("ARC_GEMV_GU")) != 0;
+  static const int e = getenv("ARC_GEMV_GU") ? (atoi(getenv("ARC_GEMV_GU")) != 0 ? 1 : 0) : -1;
+  const bool on = e < 0 ? gemm_defaults().gemv_gu : e == 1;
   if (!on || cur_T_ < 1 || cur_T_ > 8 || q2mm_ || !g.raw || !u.raw || g.type != u.type || g.N != u.N || g.K != u.K ||
       &g == &lm_head_ || &u == &lm_head_)
     return false;
@@ -318,6 +319,7 @@ bool gemv_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C, int ldc =
     gemm::GemvMtParams mg, mu;
     plan_gemv_mt(g, 0, mg);
     plan_gemv_mt(u, 0, mu);
+    if (e < 0 && mg.vk && g.type == GGML_Q6_K) return false;
     if (mg.vk != mu.vk || mg.fused != mu.fused || mg.rows != mu.rows || mg.tb != mu.tb ||
         mg.grf256 != mu.grf256 || mg.head || mu.head || (g.N % mg.rows) != 0)
       return false;
@@ -554,7 +556,7 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
   // drafts or DFlash2 2 % slower in the model). Bit-identical either way.
   {
     const bool cb = m.vk && w.type != GGML_IQ4_XS;
-    if (w.type == GGML_Q6_K) gr = 1;
+    if (w.type == GGML_Q6_K) gr = std::max(1, gemm_defaults().gemv_mt_q6k_rows);
     else if (cur_T_ < 6 && (m.vk || w.type == GGML_Q4_K)) gr = w.K >= 8192 || cb ? 4 : 2;
     else gr = w.type == GGML_IQ3_S ? 2 : m.vk ? (w.N >= 8192 ? 4 : 2) : std::min(gr, 2);
     // (the kind's floor for gemv_mt's rows, GpuDefaults::gemv_mt_rows: Xe-LPG 2, so the short rows of N <= 4,096

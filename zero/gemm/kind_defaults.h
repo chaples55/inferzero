@@ -472,6 +472,10 @@ struct GpuDefaults {
   bool qsa_scan = true;
   // hc_up1 quantizes a token's mixed row itself (ops_flashnext.cl -DHC_UPQ, ARC_HC_UP1_QUANT; set in defaults_for)
   bool hc_up1_quant = false;
+  // Fused gate+up GEMV (-DGU2) on by default on Alchemist (T=1 and non-Q6_K T=2..8; Q6_K gemv_mt_v skipped when unset).
+  bool gemv_gu = false;
+  // Q6_K rows per sub-group in gemv_mt_v (2..8 tokens): 2 on Alchemist (0 spills, bit-identical, +21% DFlash2).
+  int gemv_mt_q6k_rows = 1;
 };
 inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   const KindEntry& e = kind_entry(k);
@@ -630,6 +634,8 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  A B70 spent 17.6 us a mixer in 3 launches, a near-empty kernel ~3.8 us there (#122). On on Xe-LPG: the laptop's
   //  125H hc_up1 + quant -6.4 %, generation +1.8 %; the other kinds until measured)
   d.hc_up1_quant = k == Kind::XeLPG || k == Kind::XeHPG;
+  d.gemv_gu = k == Kind::XeHPG;
+  d.gemv_mt_q6k_rows = k == Kind::XeHPG ? 2 : 1;
   return d;
 }
 
