@@ -345,7 +345,7 @@ int main() {
     const Got r = after(hws[9], true, true, 6, s, &notes);
     check(r.pns == 2 && notes.empty(), "ps,pns=2,phg=3,ptt=2,ptpw=16 on the 27B (512 work-items) taken (notes: " + notes + ")");
   }
-  // k4 (2026-12-06): on by default for Xe-LPG only (Meteor Lake; not the 140T), k4=0 / k4=1 over the default anywhere;
+  // k4 (2026-12-06): on by default for Xe-LPG (Meteor Lake) and Xe-HPG (Alchemist Pass 1), k4=0 / k4=1 over the default anywhere;
   // never below 4 q heads a sub-group (the 27B's 6 q heads: hs 3; k4=1 there is left out with a note)
   for (const Hw& hw : hws) {
     for (int hpg : {8, 4, 6}) {
@@ -356,7 +356,7 @@ int main() {
         if (v >= 0) s.plan = v ? "k4=1" : "k4=0";
         std::string notes;
         const gemm::AttnPlan p = gemm::plan_attention(in, env_of(s), &notes);
-        const bool fits = p.hs >= 4, k4 = fits && (v < 0 ? hw.id == 0x7D55 : v == 1);
+        const bool fits = p.hs >= 4, k4 = fits && (v < 0 ? (in.kind == gemm::Kind::XeLPG || in.kind == gemm::Kind::XeHPG) : v == 1);
         const bool noted = notes.find("k4=1 left out") != std::string::npos;
         check(p.k4 == k4 && (v == 1 && !fits ? noted : notes.empty()) &&
                   gemm::attn_plan_text(p, gemm::AttnRoute::Q8).find(k4 ? "k4 1" : "k4 0") != std::string::npos,
@@ -467,9 +467,9 @@ int main() {
               notes.find("fz=" + std::to_string(v) + " left out") != std::string::npos;
     }
     check(fz_ok, std::string("attn_fa's fz, ") + hw.what + ": default " + std::to_string(fz0));
-    // (attn_fa's split combined by its last split, 1b: off by default on every kind; fcomb=0 / 1 taken, 2 left out)
+    // (attn_fa's split combined by its last split, 1b: on for Xe-HPG since Pass 1, off elsewhere; fcomb=0 / 1 taken, 2 left out)
     const bool fc0 = gemm::plan_attention(in, env_of(Sw{})).fa_fcomb;
-    bool fc_ok = fc0 == gemm::kind_entry(in.kind).attn.fa_fcomb && !fc0;
+    bool fc_ok = fc0 == gemm::kind_entry(in.kind).attn.fa_fcomb && fc0 == (in.kind == gemm::Kind::XeHPG);
     for (int v : {0, 1, 2}) {
       Sw s;
       const std::string pl = "fcomb=" + std::to_string(v);
@@ -480,9 +480,9 @@ int main() {
                               : got == fc0 && notes.find("fcomb=2 left out") != std::string::npos);
     }
     check(fc_ok, std::string("attn_fa's fcomb, ") + hw.what);
-    // (attn_gate_quant's work in attn_fa, 1c: off by default on every kind; fgate=0 / 1 taken, 2 left out)
+    // (attn_gate_quant's work in attn_fa, 1c: on for Xe-HPG since Pass 1, off elsewhere; fgate=0 / 1 taken, 2 left out)
     const bool fg0 = gemm::plan_attention(in, env_of(Sw{})).fa_fgate;
-    bool fg_ok = fg0 == gemm::kind_entry(in.kind).attn.fa_fgate && !fg0;
+    bool fg_ok = fg0 == gemm::kind_entry(in.kind).attn.fa_fgate && fg0 == (in.kind == gemm::Kind::XeHPG);
     for (int v : {0, 1, 2}) {
       Sw s;
       const std::string pl = "fgate=" + std::to_string(v);
@@ -571,11 +571,11 @@ int main() {
               notes.find("tile=3 taken as 2") != std::string::npos &&
               notes.find("rows left out") != std::string::npos,
           std::string("Inkling's prompt attention, 16 keys a tile, ") + hw.what);
-    // (tile=3, 2026-12-17: ink_attn_x where the GPU has 16-lane XMX; the B-series' default since 2026-12-18, tile=2
+    // (tile=3, 2026-12-17: ink_attn_x where the GPU has 16-lane XMX; B-series and Xe-HPG default 3; tile=2
     //  and ARC_ATTN_XMX=0 the form before; a default lowered to 2 says nothing)
     Sw t3, t2, x0;
     t3.plan = "tile=3", t2.plan = "tile=2", x0.xmx = "0";
-    const bool bs = in.kind == gemm::Kind::Xe2HPG;
+    const bool bs = in.kind == gemm::Kind::Xe2HPG || in.kind == gemm::Kind::XeHPG;
     std::string quiet;
     gemm::plan_attention(in, env_of(Sw{}), &quiet);
     gemm::AttnIn x16 = in;
@@ -584,7 +584,8 @@ int main() {
     check(tx.ink_tile == 3 && tx.ink_rows == 1 && tn.ink_tile == (reg64 ? 2 : 1) &&
               gemm::plan_attention(x16, env_of(Sw{})).ink_tile == (bs ? 3 : tile) &&
               gemm::plan_attention(x16, env_of(t2)).ink_tile == (reg64 ? 2 : 1) &&
-              gemm::plan_attention(x16, env_of(x0)).ink_tile == tile && quiet.find("tile=") == std::string::npos,
+              gemm::plan_attention(x16, env_of(x0)).ink_tile == tile &&
+              (in.kind == gemm::Kind::XeHPG || quiet.find("tile=") == std::string::npos),
           std::string("Inkling's prompt attention on XMX, ") + hw.what);
   }
   printf("%d cases, %d failed\n", cases, fails);
