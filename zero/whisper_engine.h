@@ -159,6 +159,9 @@ class WhisperEngine : public whisper::Backend {
     rtok_ = buf((size_t)maxR * 4);
     rseq_ = buf((size_t)maxR * 4);
     rpos_ = buf((size_t)maxR * 4);
+    rtok_h_.resize(maxR);
+    rseq_h_.resize(maxR);
+    rpos_h_.resize(maxR);
     logits_ = buf((size_t)maxR * Vp_ * 4);
     {  // the split cross-attention's partial results (whisper.cl wh_cross_part)
       const size_t parts = (size_t)hp_.n_head * ((A + 191) / 192) * maxR;
@@ -352,16 +355,16 @@ class WhisperEngine : public whisper::Backend {
     lens_[dst] = lens_[src];
   }
   void append(int s, const int* tok, int n, int rows, float* logits) override {
-    std::vector<int> seq(n, s), pos(n);
-    for (int i = 0; i < n; ++i) pos[i] = lens_[s] + i;
-    forward(tok, seq.data(), pos.data(), n, rows, logits, nullptr, nullptr);
+    if ((size_t)n > rseq_h_.size()) { rseq_h_.resize(n); rpos_h_.resize(n); }
+    for (int i = 0; i < n; ++i) { rseq_h_[i] = s; rpos_h_[i] = lens_[s] + i; }
+    forward(tok, rseq_h_.data(), rpos_h_.data(), n, rows, logits, nullptr, nullptr);
     lens_[s] += n;
   }
   void append_batch(const int* seqs, const int* tok, int k, float* logits, int n_vocab) override {
     (void)n_vocab;
-    std::vector<int> pos(k);
-    for (int i = 0; i < k; ++i) pos[i] = lens_[seqs[i]];
-    forward(tok, seqs, pos.data(), k, k, logits, nullptr, nullptr);
+    if ((size_t)k > rpos_h_.size()) rpos_h_.resize(k);
+    for (int i = 0; i < k; ++i) rpos_h_[i] = lens_[seqs[i]];
+    forward(tok, seqs, rpos_h_.data(), k, k, logits, nullptr, nullptr);
     for (int i = 0; i < k; ++i) ++lens_[seqs[i]];
   }
   void cross_attention(const int* tok, int n, const std::vector<std::pair<int, int>>& heads, std::vector<float>& scores,
@@ -406,8 +409,10 @@ class WhisperEngine : public whisper::Backend {
   ClRt cl_;
   std::string gemm_src_, wh_src_, wh_x8_src_;
   bool wh_x8_gemm_ok_ = false, wh_x8_dpasw_ = false, wh_x8_split_ = false, wh_x8_attn_ok_ = false;
-  bool wh_x8_sgx_tried_[3] = {false, false, false};  // (sgx = 8, 4, 2)
-  cl_kernel wh_x8_gemm_k_[3] = {nullptr, nullptr, nullptr};
+  int wh_wgy_cfg_ = 0;  // (ARC_WH_WGY: 0 auto, 1/2/4 forced)
+  int wh_x8_wgy_init_ = 1;
+  bool wh_x8_sgx_tried_[3][3] = {};       // [wgy_idx: 1,2,4][sgx_idx: 8,4,2]
+  cl_kernel wh_x8_gemm_k_[3][3] = {};     // [wgy_idx: 1,2,4][sgx_idx: 8,4,2]
   cl_kernel wh_x8_attn_k_ = nullptr;
   cl_kernel dp4a_gemm_k_ = nullptr, vit_attn_k_ = nullptr;
   KernelParts ops_, dec_k_;  // (zero/kernels/ops*.cl, decode*.cl: see KernelParts)
@@ -433,6 +438,8 @@ class WhisperEngine : public whisper::Backend {
   cl_mem save_ = nullptr;
   size_t save_bytes_ = 0;
   std::vector<int> lens_;
+  std::vector<int> rtok_h_, rseq_h_, rpos_h_;
+  std::vector<float> logits_tmp_;
   std::vector<std::pair<std::string, cl_event>> events_;
   const bool profile_ = getenv("ARC_PROF") && atoi(getenv("ARC_PROF")) != 0;
 
@@ -516,10 +523,10 @@ class WhisperEngine : public whisper::Backend {
     ss << f.rdbuf();
     return ss.str();
   }
-  // Verify whisper_x8_gemm (sgx in {8, 4, 2}) against DP4a gemm.cl on a synthetic shape
-  // exercising 2x unrolled superblock loop, odd peeled tail (nsb=3), rgroup=4 swizzle (MT=6),
-  // and both pass 0 (accumulate=0) and pass 1 (accumulate=1, two-pass residual).
-  bool check_x8_gemm(bool dpasw, bool split, int sgx, double& worst_rel, std::string& err) {
+  // Verify whisper_x8_gemm (sgx in {8, 4, 2}, wgy in {1, 2, 4}) against DP4a gemm.cl on a synthetic shape
+  // exercising 2x unrolled loop, odd superblock count (nsb=3), rgroup=4 swizzle, tail-row masking for
+  // WGY=4 (192 = 128 + 64), and both pass 0 (accumulate=0) and pass 1 (accumulate=1, two-pass residual).
+  bool check_x8_gemm(bool dpasw, bool split, int sgx, int wgy, double& worst_rel, std::string& err) {
     zrt::LaunchReal real_;
     struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
     cl_.soft_fail = true;
@@ -540,13 +547,14 @@ class WhisperEngine : public whisper::Backend {
     err.clear();
     try {
       const std::string defs = std::string("-cl-intel-256-GRF-per-thread -DWX_SGX=") + std::to_string(sgx) +
+                               " -DWX_WGY=" + std::to_string(wgy) +
                                (dpasw ? " -DWX_DPASW" : "") + (split ? " -DWX_SPLIT" : "");
       cl_kernel xk = get("whisper_x8", defs, "whisper_x8_gemm");
       cl_kernel rk = get("gemm", "-cl-intel-256-GRF-per-thread -DQTYPE=8 -DACT32", "gemm");
       cl_kernel qk = get("ops", "", "swiglu_quant");
 
       const int M = 192, N = 128, K = 768, nsb = K / 256;
-      uint32_t seed = 0x51A7u ^ (uint32_t)(sgx * 97 + (dpasw ? 13 : 0));
+      uint32_t seed = 0x51A7u ^ (uint32_t)(sgx * 97 + wgy * 31 + (dpasw ? 13 : 0));
       const auto rnd = [&]() {
         seed = seed * 1664525u + 1013904223u;
         return (float)(seed >> 8) / 8388608.0f - 1.0f;
@@ -569,9 +577,11 @@ class WhisperEngine : public whisper::Backend {
       cl_mem xmx_c = tmp.add(cl_, (size_t)M * N * 4);
 
       std::vector<float> ref_h((size_t)M * N), xmx_h((size_t)M * N);
+      const int wg_tm = 32 * wgy;
       const size_t qg[2] = {256, (size_t)M}, ql[2] = {256, 1};
       const size_t rg[2] = {(size_t)N * (M / 16 / 4), 4}, rl[2] = {16, 4};
-      const size_t xg[2] = {(size_t)(N / 16) * 8, (size_t)(M / 32)}, xl[2] = {(size_t)sgx * 8, 1};
+      const size_t xg[2] = {(size_t)(N / 16) * (size_t)wgy * 8, (size_t)((M + wg_tm - 1) / wg_tm)};
+      const size_t xl[2] = {(size_t)sgx * (size_t)wgy * 8, 1};
 
       const auto launch = [&](cl_kernel k, size_t g0, size_t g1, size_t l0, size_t l1) {
         const size_t g[2] = {g0, g1}, l[2] = {l0, l1};
@@ -611,8 +621,9 @@ class WhisperEngine : public whisper::Backend {
       }
       clFinish(cl_.queue);
       if (worst_rel < 1e-4) {
-        const int idx = sgx == 8 ? 0 : sgx == 4 ? 1 : 2;
-        wh_x8_gemm_k_[idx] = xk;
+        const int wi = wgy == 1 ? 0 : wgy == 2 ? 1 : 2;
+        const int si = sgx == 8 ? 0 : sgx == 4 ? 1 : 2;
+        wh_x8_gemm_k_[wi][si] = xk;
         return true;
       }
       return false;
@@ -729,33 +740,49 @@ class WhisperEngine : public whisper::Backend {
     const bool want_gemm = (mode == 1 || mode == 2 || mode == 3);
     const bool want_attn = (mode == 1 || mode == 2 || mode == 4);
     if (want_gemm) {
+      static const int env_wgy = getenv("ARC_WH_WGY") ? atoi(getenv("ARC_WH_WGY")) : 0;
+      wh_wgy_cfg_ = (env_wgy == 1 || env_wgy == 2 || env_wgy == 4) ? env_wgy : 0;
+      const int wgy_start = (wh_wgy_cfg_ == 1) ? 0 : (wh_wgy_cfg_ == 2) ? 1 : 2;  // auto tries 4 -> 2 -> 1
+      static constexpr int kWgy[3] = {1, 2, 4};
       double worst = 0.0;
       std::string err;
       const bool try_dpasw = (mode != 2);
-      if (try_dpasw && check_x8_gemm(true, true, 8, worst, err)) {
-        wh_x8_gemm_ok_ = true; wh_x8_dpasw_ = true; wh_x8_split_ = true; wh_x8_sgx_tried_[0] = true;
-        zlog::eprintf("inferzero: Whisper XMX GEMM (whisper_x8, DPASW, split-bar, SGX=8) passed self-test"
-                      " (max rel diff %.2e)\n", worst);
-      } else if (try_dpasw && check_x8_gemm(true, false, 8, worst, err)) {
-        wh_x8_gemm_ok_ = true; wh_x8_dpasw_ = true; wh_x8_split_ = false; wh_x8_sgx_tried_[0] = true;
-        zlog::eprintf("inferzero: Whisper XMX GEMM (whisper_x8, DPASW, SGX=8) passed self-test"
-                      " (max rel diff %.2e)\n", worst);
+      auto try_mode = [&](bool dpasw, bool split) -> int {
+        for (int wi = wgy_start; wi >= 0; --wi) {
+          if (check_x8_gemm(dpasw, split, 8, kWgy[wi], worst, err)) {
+            for (int f = wgy_start; f >= wi; --f) wh_x8_sgx_tried_[f][0] = true;
+            return kWgy[wi];
+          }
+        }
+        return 0;
+      };
+      int got_wgy = 0;
+      bool got_dpasw = false, got_split = false;
+      if (try_dpasw && (got_wgy = try_mode(true, true)) > 0) {
+        got_dpasw = true; got_split = true;
+      } else if (try_dpasw && (got_wgy = try_mode(true, false)) > 0) {
+        got_dpasw = true; got_split = false;
       } else {
         if (try_dpasw)
           zlog::eprintf("inferzero: Whisper XMX GEMM DPASW unavailable (%s), trying plain DPAS\n",
                         err.empty() ? ("diff " + std::to_string(worst)).c_str() : err.c_str());
-        if (check_x8_gemm(false, true, 8, worst, err)) {
-          wh_x8_gemm_ok_ = true; wh_x8_dpasw_ = false; wh_x8_split_ = true; wh_x8_sgx_tried_[0] = true;
-          zlog::eprintf("inferzero: Whisper XMX GEMM (whisper_x8, DPAS, split-bar, SGX=8) passed self-test"
-                        " (max rel diff %.2e)\n", worst);
-        } else if (check_x8_gemm(false, false, 8, worst, err)) {
-          wh_x8_gemm_ok_ = true; wh_x8_dpasw_ = false; wh_x8_split_ = false; wh_x8_sgx_tried_[0] = true;
-          zlog::eprintf("inferzero: Whisper XMX GEMM (whisper_x8, DPAS, SGX=8) passed self-test"
-                        " (max rel diff %.2e)\n", worst);
-        } else {
-          zlog::eprintf("inferzero: Whisper XMX GEMM self-test failed (%s), falling back to DP4a gemm.cl\n",
-                        err.empty() ? ("diff " + std::to_string(worst)).c_str() : err.c_str());
+        if ((got_wgy = try_mode(false, true)) > 0) {
+          got_dpasw = false; got_split = true;
+        } else if ((got_wgy = try_mode(false, false)) > 0) {
+          got_dpasw = false; got_split = false;
         }
+      }
+      if (got_wgy > 0) {
+        wh_x8_gemm_ok_ = true;
+        wh_x8_dpasw_ = got_dpasw;
+        wh_x8_split_ = got_split;
+        wh_x8_wgy_init_ = got_wgy;
+        zlog::eprintf("inferzero: Whisper XMX GEMM (whisper_x8, %s%s, WGY=%d, SGX=8) passed self-test"
+                      " (max rel diff %.2e)\n",
+                      got_dpasw ? "DPASW" : "DPAS", got_split ? ", split-bar" : "", got_wgy, worst);
+      } else {
+        zlog::eprintf("inferzero: Whisper XMX GEMM self-test failed (%s), falling back to DP4a gemm.cl\n",
+                      err.empty() ? ("diff " + std::to_string(worst)).c_str() : err.c_str());
       }
     }
     if (want_attn) {
@@ -808,8 +835,9 @@ class WhisperEngine : public whisper::Backend {
       path_said_ = true;
       const char* gpath = wh_x8_gemm_ok_ ? (wh_x8_dpasw_ ? "XMX DPASW (whisper_x8)" : "XMX DPAS (whisper_x8)")
                                          : "DP4a (gemm.cl)";
-      zlog::eprintf("inferzero: the speech encoder (Whisper): int8 GEMMs%s on %s, attn on %s\n",
-                    two_ ? ", two passes," : "", gpath, wh_x8_attn_ok_ ? "XMX (whisper_attn_x8)" : "vit_attn_rows");
+      zlog::eprintf("inferzero: the speech encoder (Whisper): int8 GEMMs%s on %s WGY=%d, attn on %s\n",
+                    two_ ? ", two passes," : "", gpath, wh_x8_wgy_init_,
+                    wh_x8_attn_ok_ ? "XMX (whisper_attn_x8)" : "vit_attn_rows");
     }
     if (w.raw && rows >= 1 && rows <= 8 && !two_ && !no_gemv) {
       int N = w.N, K = w.K, M = Mp, c0 = 0, a = 0;
@@ -833,26 +861,34 @@ class WhisperEngine : public whisper::Backend {
     if (wh_x8_gemm_ok_ && Mp >= 32 && Mp % 32 == 0 && w.N % 32 == 0 && w.K % 256 == 0 && ldc % 4 == 0) {
       const int sgx_idx = (w.N % 128 == 0) ? 0 : (w.N % 64 == 0) ? 1 : 2;
       const int sgx = (sgx_idx == 0) ? 8 : (sgx_idx == 1) ? 4 : 2;
-      if (!wh_x8_sgx_tried_[sgx_idx]) {
-        wh_x8_sgx_tried_[sgx_idx] = true;
-        double worst = 0.0;
-        std::string err;
-        if (!check_x8_gemm(wh_x8_dpasw_, wh_x8_split_, sgx, worst, err))
-          zlog::eprintf("inferzero: Whisper XMX GEMM SGX=%d self-test failed (%s), using DP4a for N=%d\n", sgx,
-                        err.empty() ? ("diff " + std::to_string(worst)).c_str() : err.c_str(), w.N);
-      }
-      if (cl_kernel xk = wh_x8_gemm_k_[sgx_idx]) {
-        int M = Mp, N = w.N, K = w.K, lc = ldc, co = 0;
-        const int nsb = K / 256, splits = K > 8192 ? (nsb + 16) / 17 : 1;
-        size_t g[2] = {(size_t)(N / 16) * 8, (size_t)(Mp / 32)}, l[2] = {(size_t)sgx * 8, 1};
-        for (int pass = 0; pass < (two_ ? 2 : 1); ++pass)
-          for (int sp = 0; sp < splits; ++sp) {
-            int s0 = nsb * sp / splits, s1 = nsb * (sp + 1) / splits, ac = sp == 0 && pass == 0 ? 0 : 1;
-            set_args(xk, 0, w.wq, w.wh, pass == 0 ? aq_ : aq2_, pass == 0 ? asc_ : asc2_,
-                     C, M, N, K, lc, co, ac, s0, s1);
-            run(Mp >= 256 ? "enc_gemm_x8" : "dec_gemm_x8", xk, 2, g, l);
-          }
-        return;
+      const int wgy_start = (wh_wgy_cfg_ == 1) ? 0 : (wh_wgy_cfg_ == 2) ? 1 : (wh_wgy_cfg_ == 4) ? 2
+                          : (Mp >= 128 ? 2 : Mp >= 64 ? 1 : 0);
+      static constexpr int kWgy[3] = {1, 2, 4};
+      for (int wi = wgy_start; wi >= 0; --wi) {
+        const int wgy = kWgy[wi];
+        if (!wh_x8_sgx_tried_[wi][sgx_idx]) {
+          wh_x8_sgx_tried_[wi][sgx_idx] = true;
+          double worst = 0.0;
+          std::string err;
+          if (!check_x8_gemm(wh_x8_dpasw_, wh_x8_split_, sgx, wgy, worst, err))
+            zlog::eprintf("inferzero: Whisper XMX GEMM WGY=%d SGX=%d self-test failed (%s), falling back\n",
+                          wgy, sgx, err.empty() ? ("diff " + std::to_string(worst)).c_str() : err.c_str());
+        }
+        if (cl_kernel xk = wh_x8_gemm_k_[wi][sgx_idx]) {
+          int M = Mp, N = w.N, K = w.K, lc = ldc, co = 0;
+          const int nsb = K / 256, splits = K > 8192 ? (nsb + 16) / 17 : 1;
+          const int wg_tm = 32 * wgy;
+          size_t g[2] = {(size_t)(N / 16) * (size_t)wgy * 8, (size_t)((Mp + wg_tm - 1) / wg_tm)};
+          size_t l[2] = {(size_t)sgx * (size_t)wgy * 8, 1};
+          for (int pass = 0; pass < (two_ ? 2 : 1); ++pass)
+            for (int sp = 0; sp < splits; ++sp) {
+              int s0 = nsb * sp / splits, s1 = nsb * (sp + 1) / splits, ac = sp == 0 && pass == 0 ? 0 : 1;
+              set_args(xk, 0, w.wq, w.wh, pass == 0 ? aq_ : aq2_, pass == 0 ? asc_ : asc2_,
+                       C, M, N, K, lc, co, ac, s0, s1);
+              run(Mp >= 256 ? "enc_gemm_x8" : "dec_gemm_x8", xk, 2, g, l);
+            }
+          return;
+        }
       }
     }
     if (!dp4a_gemm_k_) dp4a_gemm_k_ = get("gemm", "-cl-intel-256-GRF-per-thread -DQTYPE=8 -DACT32", "gemm");
@@ -944,9 +980,13 @@ class WhisperEngine : public whisper::Backend {
     if (heads)  // (map below has n_head entries)
       for (const auto& [hl, hh] : *heads)
         if (hl < 0 || hl >= L || hh < 0 || hh >= hp_.n_head) throw std::runtime_error("whisper: alignment head out of range");
-    clEnqueueWriteBuffer(cl_.queue, rtok_, CL_FALSE, 0, (size_t)n * 4, tok, 0, nullptr, nullptr);
-    clEnqueueWriteBuffer(cl_.queue, rseq_, CL_FALSE, 0, (size_t)n * 4, seq, 0, nullptr, nullptr);
-    clEnqueueWriteBuffer(cl_.queue, rpos_, CL_FALSE, 0, (size_t)n * 4, pos, 0, nullptr, nullptr);
+    if ((size_t)n > rtok_h_.size()) { rtok_h_.resize(n); rseq_h_.resize(n); rpos_h_.resize(n); }
+    if (tok != rtok_h_.data()) memcpy(rtok_h_.data(), tok, (size_t)n * 4);
+    if (seq != rseq_h_.data()) memcpy(rseq_h_.data(), seq, (size_t)n * 4);
+    if (pos != rpos_h_.data()) memcpy(rpos_h_.data(), pos, (size_t)n * 4);
+    clEnqueueWriteBuffer(cl_.queue, rtok_, CL_FALSE, 0, (size_t)n * 4, rtok_h_.data(), 0, nullptr, nullptr);
+    clEnqueueWriteBuffer(cl_.queue, rseq_, CL_FALSE, 0, (size_t)n * 4, rseq_h_.data(), 0, nullptr, nullptr);
+    clEnqueueWriteBuffer(cl_.queue, rpos_, CL_FALSE, 0, (size_t)n * 4, rpos_h_.data(), 0, nullptr, nullptr);
     if (heads) {
       const size_t need = heads->size() * (size_t)n * A * 4;
       if (need > save_bytes_) {
@@ -1034,9 +1074,17 @@ class WhisperEngine : public whisper::Backend {
     }
     ln_quant(x_, y_, pend, D, n, dec_lng_, dec_lnb_, Mp);
     gemm(head_, Mp, logits_, Vp_, n);
-    std::vector<float> all((size_t)rows * Vp_);
-    clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, (size_t)(n - rows) * Vp_ * 4, all.size() * 4, all.data(), 0, nullptr, nullptr);
-    for (int r = 0; r < rows; ++r) memcpy(logits + (size_t)r * V, &all[(size_t)r * Vp_], (size_t)V * 4);
+    if (rows == 1) {
+      clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, (size_t)(n - 1) * Vp_ * 4, (size_t)V * 4, logits,
+                          0, nullptr, nullptr);
+    } else {
+      const size_t need = (size_t)rows * Vp_;
+      if (logits_tmp_.size() < need) logits_tmp_.resize(need);
+      clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, (size_t)(n - rows) * Vp_ * 4, need * 4,
+                          logits_tmp_.data(), 0, nullptr, nullptr);
+      for (int r = 0; r < rows; ++r)
+        memcpy(logits + (size_t)r * V, &logits_tmp_[(size_t)r * Vp_], (size_t)V * 4);
+    }
     if (heads && scores) {
       scores->resize(heads->size() * (size_t)n * A);
       clEnqueueReadBuffer(cl_.queue, save_, CL_TRUE, 0, scores->size() * 4, scores->data(), 0, nullptr, nullptr);

@@ -444,6 +444,7 @@ ARC_WH_FT	the encoders (vision, audio, speech)	yes	docs	catalog + tuner
 ARC_WH_GEMV	the encoders (vision, audio, speech)	yes	docs	retire
 ARC_WH_Q2	the encoders (vision, audio, speech)	yes	docs	registry row
 ARC_WH_RB	the encoders (vision, audio, speech)	yes	docs	catalog + tuner
+ARC_WH_WGY	the encoders (vision, audio, speech)	no	none	Whisper whisper_x8_gemm row-tile factor (0=auto 4->2->1, or 1/2/4 forced; WGY=2/4 share B across row sub-groups in SLM; CT 106 A770 to benchmark)
 ARC_WH_XMX	the encoders (vision, audio, speech)	no	docs	registry row
 ARC_WIDE_ROWS	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_X16	the f16 GEMM	yes	sweep,kind	catalog + tuner

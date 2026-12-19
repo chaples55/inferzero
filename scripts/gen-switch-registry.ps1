@@ -288,6 +288,8 @@ $overrides["ATTN_FX_RT"] = ("opt-in override (4 or 8 rows/SG for attn_fx_x8; =4 
   "2x occupancy A/B on CT 106)")
 $overrides["DEC_FCOMB"] = ("opt-in everywhere (bit for bit: in-kernel last-split combine inside attn_decode, skips " +
   "attn_combine launch and skips apart_ when ns==1): CT 106 A770 to verify bit-identity and measure")
+$overrides["WH_WGY"] = ("Whisper whisper_x8_gemm row-tile factor (0=auto 4->2->1, or 1/2/4 forced; " +
+  "WGY=2/4 share B across row sub-groups in SLM; CT 106 A770 to benchmark)")
 $overrides["PLE_WARM"] = "auto (2026-12-19): the PLE table read into the page cache after load where the RAM " +
   "free less the planned growth holds it (bit for bit); =1 always, =0 never"
 $overrides["MOE_W8_INLINE"] = "opt-in everywhere (bit for bit, kit C; the laptop slower): " +

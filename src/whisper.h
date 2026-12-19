@@ -23,6 +23,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -366,7 +367,19 @@ class Model {
 // 400-sample periodic Hann window, hop 160, reflect-padded STFT (center), power, 128 Slaney mel filters (librosa,
 // 0-8000 Hz), log10(max(x, 1e-10)), clamped to the maximum - 8, (x + 4) / 4. The audio is padded with 30 s of zeros
 // (as transcribe.py does), so every window, the last one too, has real frames.
-inline std::vector<float> mel_filters(int n_mels) {
+namespace detail {
+
+struct MelFilterTable {
+  std::vector<float> w;
+  std::vector<int> lo, hi;  // inclusive nonzero bin span per mel row (lo > hi => empty)
+};
+
+inline const MelFilterTable& cached_mel_filters(int n_mels) {
+  static std::mutex mu;
+  static std::map<int, MelFilterTable> cache;
+  std::lock_guard<std::mutex> lk(mu);
+  auto it = cache.find(n_mels);
+  if (it != cache.end()) return it->second;
   const int nb = kFft / 2 + 1;
   auto hz2mel = [](double f) {
     const double f_sp = 200.0 / 3, min_log_hz = 1000.0, min_log_mel = min_log_hz / f_sp, logstep = std::log(6.4) / 27.0;
@@ -379,16 +392,166 @@ inline std::vector<float> mel_filters(int n_mels) {
   std::vector<double> mf(n_mels + 2);
   const double lo = hz2mel(0.0), hi = hz2mel(8000.0);
   for (int i = 0; i < n_mels + 2; ++i) mf[i] = mel2hz(lo + (hi - lo) * i / (n_mels + 1));
-  std::vector<float> w((size_t)n_mels * nb, 0.0f);
+  MelFilterTable tbl;
+  tbl.w.assign((size_t)n_mels * nb, 0.0f);
+  tbl.lo.assign((size_t)n_mels, nb);
+  tbl.hi.assign((size_t)n_mels, -1);
   for (int i = 0; i < n_mels; ++i) {
     const double enorm = 2.0 / (mf[i + 2] - mf[i]);
+    int first = nb, last = -1;
     for (int k = 0; k < nb; ++k) {
       const double f = (double)k * kSampleRate / kFft;
       const double lower = (f - mf[i]) / (mf[i + 1] - mf[i]), upper = (mf[i + 2] - f) / (mf[i + 2] - mf[i + 1]);
-      w[(size_t)i * nb + k] = (float)(std::max(0.0, std::min(lower, upper)) * enorm);
+      const float val = (float)(std::max(0.0, std::min(lower, upper)) * enorm);
+      tbl.w[(size_t)i * nb + k] = val;
+      if (val != 0.0f) {
+        if (k < first) first = k;
+        last = k;
+      }
+    }
+    tbl.lo[(size_t)i] = first;
+    tbl.hi[(size_t)i] = last;
+  }
+  return cache.emplace(n_mels, std::move(tbl)).first->second;
+}
+
+// Precomputed Hann window and twiddles for the exact 400-pt real FFT (400 = 16 x 25, 25 = 5 x 5).
+struct Fft400Tables {
+  float win[kFft];
+  float tw400_r[9][25], tw400_i[9][25];
+  float tw25_r[5][5], tw25_i[5][5];
+  float log_floor;
+  Fft400Tables() {
+    constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+    for (int i = 0; i < kFft; ++i) win[i] = (float)(0.5 - 0.5 * std::cos(kTwoPi * i / kFft));
+    for (int k1 = 0; k1 < 9; ++k1)
+      for (int n2 = 0; n2 < 25; ++n2) {
+        const double a = -kTwoPi * (double)((k1 * n2) % kFft) / kFft;
+        tw400_r[k1][n2] = (float)std::cos(a);
+        tw400_i[k1][n2] = (float)std::sin(a);
+      }
+    for (int c = 0; c < 5; ++c)
+      for (int b = 0; b < 5; ++b) {
+        const double a = -kTwoPi * (double)((c * b) % 25) / 25.0;
+        tw25_r[c][b] = (float)std::cos(a);
+        tw25_i[c][b] = (float)std::sin(a);
+      }
+    log_floor = std::log10(1e-10f);
+  }
+};
+
+inline const Fft400Tables& fft400_tables() {
+  static const Fft400Tables t;
+  return t;
+}
+
+// 5-point forward complex DFT: y[m] = sum_{n=0}^{4} x[n] * exp(-i * 2*pi*m*n / 5).
+inline void dft5(float x0r, float x0i, float x1r, float x1i, float x2r, float x2i,
+                 float x3r, float x3i, float x4r, float x4i, float yr[5], float yi[5]) {
+  constexpr float c1 = 0.30901699437494742f;   // cos(2*pi/5)
+  constexpr float c2 = -0.80901699437494742f;  // cos(4*pi/5)
+  constexpr float s1 = 0.95105651629515357f;   // sin(2*pi/5)
+  constexpr float s2 = 0.58778525229247313f;   // sin(4*pi/5)
+  const float t0r = x1r + x4r, t0i = x1i + x4i;
+  const float t1r = x2r + x3r, t1i = x2i + x3i;
+  const float d0r = x1r - x4r, d0i = x1i - x4i;
+  const float d1r = x2r - x3r, d1i = x2i - x3i;
+  yr[0] = x0r + t0r + t1r;
+  yi[0] = x0i + t0i + t1i;
+  const float u1r = x0r + c1 * t0r + c2 * t1r, u1i = x0i + c1 * t0i + c2 * t1i;
+  const float u2r = x0r + c2 * t0r + c1 * t1r, u2i = x0i + c2 * t0i + c1 * t1i;
+  const float v1r = s1 * d0r + s2 * d1r, v1i = s1 * d0i + s2 * d1i;
+  const float v2r = s2 * d0r - s1 * d1r, v2i = s2 * d0i - s1 * d1i;
+  yr[1] = u1r + v1i; yi[1] = u1i - v1r;
+  yr[4] = u1r - v1i; yi[4] = u1i + v1r;
+  yr[2] = u2r + v2i; yi[2] = u2i - v2r;
+  yr[3] = u2r - v2i; yi[3] = u2i + v2r;
+}
+
+// Exact 400-point real-input power spectrum pw[0..200] via mixed-radix Cooley-Tukey (400 = 16 x 25, 25 = 5 x 5).
+// Uses Hermitian symmetry so only k1 in [0..8] are transformed (~25x fewer FLOPs than naive 201x400 DFT).
+inline void fft400_power(const float fr[kFft], const Fft400Tables& tab, float pw[kFft / 2 + 1]) {
+  constexpr float c1 = 0.92387953251128674f;  // cos(pi/8)
+  constexpr float s1 = 0.38268343236508978f;  // sin(pi/8)
+  constexpr float h = 0.70710678118654752f;   // sqrt(2)/2
+  float xr[9][25], xi[9][25];
+  // Stage 1: 25 real 16-pt FFTs (4x4 radix-4) over n1 in [0..15], keeping k1 in [0..8], then twiddle W_400^(k1*n2).
+  for (int n2 = 0; n2 < 25; ++n2) {
+    const float* p = fr + n2;
+    const float a0 = p[0] + p[200], b0 = p[0] - p[200];
+    const float c0 = p[100] + p[300], d0 = p[100] - p[300];
+    const float a1 = p[25] + p[225], b1 = p[25] - p[225];
+    const float c1_ = p[125] + p[325], d1_ = p[125] - p[325];
+    const float a2 = p[50] + p[250], b2 = p[50] - p[250];
+    const float c2_ = p[150] + p[350], d2_ = p[150] - p[350];
+    const float a3 = p[75] + p[275], b3 = p[75] - p[275];
+    const float c3_ = p[175] + p[375], d3_ = p[175] - p[375];
+
+    float yr[9], yi[9];
+    // r = 0 -> Y[0], Y[4], Y[8]
+    const float e0 = a0 + c0, e1 = a1 + c1_, e2 = a2 + c2_, e3 = a3 + c3_;
+    yr[0] = (e0 + e2) + (e1 + e3); yi[0] = 0.0f;
+    yr[8] = (e0 + e2) - (e1 + e3); yi[8] = 0.0f;
+    yr[4] = e0 - e2; yi[4] = -(e1 - e3);
+    // r = 2 -> Y[2], Y[6]
+    const float f0 = a0 - c0, f1 = a1 - c1_, f2 = a2 - c2_, f3 = a3 - c3_;
+    const float fd = h * (f1 - f3), fs = h * (f1 + f3);
+    yr[2] = f0 + fd; yi[2] = -f2 - fs;
+    yr[6] = f0 - fd; yi[6] = f2 - fs;
+    // r = 1 -> Y[1], Y[5], Y[7] = conj(Y[9]), Y[3] = conj(Y[13])
+    const float u0r = b0, u0i = -d0;
+    const float u1r = b1 * c1 - d1_ * s1, u1i = -b1 * s1 - d1_ * c1;
+    const float u2r = h * (b2 - d2_), u2i = -h * (b2 + d2_);
+    const float u3r = b3 * s1 - d3_ * c1, u3i = -b3 * c1 - d3_ * s1;
+    const float p0r = u0r + u2r, p0i = u0i + u2i;
+    const float p1r = u0r - u2r, p1i = u0i - u2i;
+    const float o0r = u1r + u3r, o0i = u1i + u3i;
+    const float o1r = u1r - u3r, o1i = u1i - u3i;
+    yr[1] = p0r + o0r; yi[1] = p0i + o0i;
+    yr[5] = p1r + o1i; yi[5] = p1i - o1r;
+    yr[7] = p0r - o0r; yi[7] = -(p0i - o0i);
+    yr[3] = p1r - o1i; yi[3] = -(p1i + o1r);
+
+    xr[0][n2] = yr[0]; xi[0][n2] = 0.0f;
+    for (int k1 = 1; k1 < 9; ++k1) {
+      const float wr = tab.tw400_r[k1][n2], wi = tab.tw400_i[k1][n2];
+      xr[k1][n2] = yr[k1] * wr - yi[k1] * wi;
+      xi[k1][n2] = yr[k1] * wi + yi[k1] * wr;
     }
   }
-  return w;
+  // Stage 2: 9 complex 25-pt DFTs (5x5 Cooley-Tukey) over n2 in [0..24], storing |X[k]|^2 for bins 0..200.
+  for (int k1 = 0; k1 < 9; ++k1) {
+    float gr[5][5], gi[5][5];
+    for (int b = 0; b < 5; ++b) {
+      float yr[5], yi[5];
+      dft5(xr[k1][b], xi[k1][b], xr[k1][5 + b], xi[k1][5 + b], xr[k1][10 + b], xi[k1][10 + b],
+           xr[k1][15 + b], xi[k1][15 + b], xr[k1][20 + b], xi[k1][20 + b], yr, yi);
+      gr[0][b] = yr[0]; gi[0][b] = yi[0];
+      for (int c = 1; c < 5; ++c) {
+        const float wr = tab.tw25_r[c][b], wi = tab.tw25_i[c][b];
+        gr[c][b] = yr[c] * wr - yi[c] * wi;
+        gi[c][b] = yr[c] * wi + yi[c] * wr;
+      }
+    }
+    const bool sym = (k1 == 0 || k1 == 8);
+    for (int c = 0; c < 5; ++c) {
+      float yr[5], yi[5];
+      dft5(gr[c][0], gi[c][0], gr[c][1], gi[c][1], gr[c][2], gi[c][2],
+           gr[c][3], gi[c][3], gr[c][4], gi[c][4], yr, yi);
+      for (int d = 0; d < 5; ++d) {
+        const int k = k1 + 16 * (c + 5 * d);
+        if (sym && k > 200) continue;
+        const int bin = (k <= 200) ? k : (kFft - k);
+        pw[bin] = yr[d] * yr[d] + yi[d] * yi[d];
+      }
+    }
+  }
+}
+
+}  // namespace detail
+
+inline std::vector<float> mel_filters(int n_mels) {
+  return detail::cached_mel_filters(n_mels).w;
 }
 
 // mel[n_mels][n_frames] of samples + 30 s of zeros (pad: other zeros; Qwen3-ASR, Hugging Face's
@@ -396,49 +559,78 @@ inline std::vector<float> mel_filters(int n_mels) {
 inline std::vector<float> log_mel(const std::vector<float>& x, int n_mels, int& n_frames, int& content_frames,
                                   int64_t pad = kWindowSamples) {
   const int nb = kFft / 2 + 1;
-  const int64_t L = (int64_t)x.size() + pad;  // (the padded length)
+  const int64_t nx = (int64_t)x.size();
+  const int64_t L = nx + pad;  // (the padded length)
   n_frames = (int)(L / kHop);
-  content_frames = (int)((int64_t)x.size() / kHop);
-  auto sample = [&](int64_t i) -> float {  // the padded signal with reflect padding of kFft / 2 at both ends
-    if (i < 0) i = -i;
-    if (i >= L) i = 2 * (L - 1) - i;
-    return i < (int64_t)x.size() ? x[(size_t)i] : 0.0f;
-  };
-  std::vector<float> win(kFft), cs((size_t)nb * kFft), sn((size_t)nb * kFft);
-  for (int i = 0; i < kFft; ++i) win[i] = (float)(0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * i / kFft));
-  for (int k = 0; k < nb; ++k)
-    for (int i = 0; i < kFft; ++i) {
-      const double a = 2.0 * 3.14159265358979323846 * (double)((int64_t)k * i % kFft) / kFft;
-      cs[(size_t)k * kFft + i] = (float)std::cos(a);
-      sn[(size_t)k * kFft + i] = (float)std::sin(a);
-    }
-  const std::vector<float> filt = mel_filters(n_mels);
+  content_frames = (int)(nx / kHop);
+  if (n_frames <= 0 || n_mels <= 0) return {};
+  const detail::Fft400Tables& tab = detail::fft400_tables();
+  const detail::MelFilterTable& filt = detail::cached_mel_filters(n_mels);
+  // Skip frames whose window [c, c + kFft) lies completely in the zero-pad region (accounting for reflect pad at L):
+  //   c >= nx  AND  2 * (L - 1) - (c + kFft - 1) >= nx.
+  const int64_t t_skip_lo = (nx + kFft / 2 + kHop - 1) / kHop;
+  const int64_t max_c_end = 2 * (L - 1) - nx;
+  const int64_t t_skip_hi = max_c_end >= (kFft / 2 - 1) ? (max_c_end - (kFft / 2 - 1)) / kHop + 1 : 0;
+  const int skip_begin = (int)std::clamp<int64_t>(t_skip_lo, 0, n_frames);
+  const int skip_end = (int)std::clamp<int64_t>(t_skip_hi, skip_begin, n_frames);
+  const int active_frames = skip_begin + (n_frames - skip_end);
+
   std::vector<float> mel((size_t)n_mels * n_frames);
-#pragma omp parallel
-  {
-    std::vector<float> fr(kFft), pw(nb);
-#pragma omp for schedule(static)
-    for (int t = 0; t < n_frames; ++t) {
-      const int64_t c = (int64_t)t * kHop - kFft / 2;
-      for (int i = 0; i < kFft; ++i) fr[i] = win[i] * sample(c + i);
-      for (int k = 0; k < nb; ++k) {
-        const float* ck = &cs[(size_t)k * kFft];
-        const float* sk = &sn[(size_t)k * kFft];
-        float re = 0, im = 0;
-        for (int i = 0; i < kFft; ++i) { re += ck[i] * fr[i]; im += sk[i] * fr[i]; }
-        pw[k] = re * re + im * im;
-      }
-      for (int m = 0; m < n_mels; ++m) {
-        const float* f = &filt[(size_t)m * nb];
-        float s = 0;
-        for (int k = 0; k < nb; ++k) s += f[k] * pw[k];
-        mel[(size_t)m * n_frames + t] = std::log10(std::max(s, 1e-10f));
+  auto process_frame = [&](int t) -> float {
+    float fr[kFft], pw[kFft / 2 + 1];
+    const int64_t c = (int64_t)t * kHop - kFft / 2;
+    if (c >= 0 && c + kFft <= nx) {
+      const float* xp = x.data() + (size_t)c;
+      for (int i = 0; i < kFft; ++i) fr[i] = tab.win[i] * xp[i];
+    } else {
+      for (int i = 0; i < kFft; ++i) {
+        int64_t idx = c + i;
+        if (idx < 0) idx = -idx;
+        if (idx >= L) idx = 2 * (L - 1) - idx;
+        fr[i] = idx < nx ? tab.win[i] * x[(size_t)idx] : 0.0f;
       }
     }
+    detail::fft400_power(fr, tab, pw);
+    float fmx = tab.log_floor;
+    for (int m = 0; m < n_mels; ++m) {
+      const float* f = filt.w.data() + (size_t)m * nb;
+      const int k0 = filt.lo[(size_t)m], k1 = filt.hi[(size_t)m];
+      float s = 0.0f;
+      for (int k = k0; k <= k1; ++k) s += f[k] * pw[k];
+      const float v = std::log10(std::max(s, 1e-10f));
+      mel[(size_t)m * n_frames + t] = v;
+      if (v > fmx) fmx = v;
+    }
+    return fmx;
+  };
+
+  float mx = (skip_begin < skip_end) ? tab.log_floor : -1e30f;
+  if (active_frames >= 512) {
+#pragma omp parallel
+    {
+      float lmx = mx;
+#pragma omp for schedule(static)
+      for (int i = 0; i < active_frames; ++i) {
+        const int t = (i < skip_begin) ? i : (skip_end + (i - skip_begin));
+        const float fmx = process_frame(t);
+        if (fmx > lmx) lmx = fmx;
+      }
+#pragma omp critical
+      if (lmx > mx) mx = lmx;
+    }
+  } else {
+    for (int t = 0; t < skip_begin; ++t) mx = std::max(mx, process_frame(t));
+    for (int t = skip_end; t < n_frames; ++t) mx = std::max(mx, process_frame(t));
   }
-  float mx = -1e30f;
-  for (float v : mel) mx = std::max(mx, v);
-  for (float& v : mel) v = (std::max(v, mx - 8.0f) + 4.0f) / 4.0f;
+
+  const float lo = mx - 8.0f;
+  const float floor_norm = (std::max(tab.log_floor, lo) + 4.0f) * 0.25f;
+  for (int m = 0; m < n_mels; ++m) {
+    float* row = mel.data() + (size_t)m * n_frames;
+    for (int t = 0; t < skip_begin; ++t) row[t] = (std::max(row[t], lo) + 4.0f) * 0.25f;
+    if (skip_begin < skip_end) std::fill(row + skip_begin, row + skip_end, floor_norm);
+    for (int t = skip_end; t < n_frames; ++t) row[t] = (std::max(row[t], lo) + 4.0f) * 0.25f;
+  }
   return mel;
 }
 
