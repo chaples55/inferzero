@@ -100,10 +100,11 @@
   bool dfl_ = false;
  private:
   struct DflLayer {
-    GpuWeight q, k, v, o, gate, up, down, akp, mkp;
+    GpuWeight q, k, v, qkv, o, gate, up, gu, down, akp, mkp;
     cl_mem in_norm = nullptr, post_norm = nullptr, qn = nullptr, kn = nullptr, abase = nullptr, mbase = nullptr,
            rk = nullptr, rv = nullptr;
   };
+  static constexpr int kDflMaxSplits = 32;
   std::vector<DflLayer> dfl_l_;
   std::vector<GpuWeight> dfl_fc_;  // fc columns of each target layer (E x E)
   GpuWeight dfl_hproj_;
@@ -115,11 +116,23 @@
   float dfl_theta_ = 1e7f, dfl_eps_ = 1e-6f;
   std::vector<cl_mem> dfl_acc_;  // fc accumulators of the captured chunks
   cl_mem dfl_x_ = nullptr, dfl_h_ = nullptr, dfl_t_ = nullptr, dfl_dyn_ = nullptr, dfl_q_ = nullptr, dfl_k_ = nullptr,
-         dfl_v_ = nullptr, dfl_o_ = nullptr, dfl_gu_ = nullptr, dfl_hp_ = nullptr, dfl_ck_ = nullptr, dfl_cv_ = nullptr;
-  // the selector codebooks (bf16, host) from the mapped safetensors file
+         dfl_v_ = nullptr, dfl_qkv_ = nullptr, dfl_o_ = nullptr, dfl_gu_ = nullptr, dfl_hp_ = nullptr,
+         dfl_ck_ = nullptr, dfl_cv_ = nullptr, dfl_part_ = nullptr;
+  // GPU candidate selector buffers (FP16 codebooks + top-K scratch + single-readback result [ids[16], p[16]])
+  cl_mem dfl_pred_g_ = nullptr, dfl_succ_g_ = nullptr, dfl_ids_map_g_ = nullptr, dfl_cidx_ = nullptr,
+         dfl_cval_ = nullptr, dfl_rmx_ = nullptr, dfl_rz_ = nullptr, dfl_prev_ = nullptr, dfl_res_ = nullptr;
+  float* dfl_x_h_ = nullptr;  // double-buffered host-USM staging for async dfl_x_ uploads
+  int dfl_x_half_ = 0;
+  // cache kernel handles used every draft step
+  cl_kernel k_dfl_norm_rope_ = nullptr, k_dfl_attn_ = nullptr, k_dfl_attn_comb_ = nullptr,
+            k_dfl_topk_ = nullptr, k_dfl_select_ = nullptr, k_dfl_kv_store_ = nullptr;
+  // the selector codebooks (bf16 from safetensors, or quantized rows from a GGUF drafter)
   plat::FileMap dfl_fm_;  // (the safetensors file mapped, src/platform.h)
   const uint8_t* dfl_base_ = nullptr;
   const uint16_t *dfl_pred_ = nullptr, *dfl_succ_ = nullptr;
+  std::unique_ptr<GgufFile> dfl_gf_;
+  const GgufTensor *dfl_pred_t_ = nullptr, *dfl_succ_t_ = nullptr;
+  bool dfl_base_2side_ = false;  // (conv base_kernel has separate input / output sides [2][K][E])
   std::vector<float> dfl_lg_, dfl_hph_;
   uint64_t dfl_steps_ = 0;
 
@@ -131,6 +144,9 @@
     dfl_base_ = nullptr;
     dfl_pred_ = dfl_succ_ = nullptr;
     dfl_st_.clear();
+    dfl_gf_.reset();
+    dfl_pred_t_ = dfl_succ_t_ = nullptr;
+    dfl_base_2side_ = false;
   }
   void dfl_open(const std::string& file) {
     if (!dfl_fm_.open(file.c_str())) throw std::runtime_error("cannot open " + file);
@@ -179,16 +195,18 @@
     const auto v = dfl_f32(dfl_t(n));
     return buf(v.size() * 4, v.data());
   }
-  // a bf16 matrix [N][K] (columns k0 .. k0 + K of rows of Kfull) as a Q4_0 weight
-  GpuWeight dfl_w(const std::string& n, int k0 = 0, int Kc = 0) {
+  // a bf16 matrix [N][K] (columns k0 .. k0 + K of rows of Kfull) quantized to Q4_0 host bytes
+  HostRows dfl_w_q4(const std::string& n, int& N, int& K, int k0 = 0, int Kc = 0) {
     const StTensor& t = dfl_t(n);
     if (t.shape.size() != 2 || t.shape[0] > INT_MAX || t.shape[1] > INT_MAX || k0 < 0 || (Kc ? (int64_t)k0 + Kc : 0) > t.shape[1])
       throw std::runtime_error("DFlash: " + n + " is not a matrix of the expected width");
-    const int N = (int)t.shape[0], Kf = (int)t.shape[1], K = Kc ? Kc : Kf;
+    N = (int)t.shape[0];
+    const int Kf = (int)t.shape[1];
+    K = Kc ? Kc : Kf;
     // Q4_0: the drafter's weights are read for every draft block; at half the bytes of Q8_0 its layers take ~45 %
     // less time (27B code: 539 -> 296 ms per answer, 16.9 -> 17.2 tok/s; 35B 160 -> 105 ms), the drafts are taken
     // as often (27B code 84.5 vs 85.4 %, 35B equal) and the drafter needs 0.84 GiB less (27B; Q8_0 before 17 Oct)
-    const HostRows q = host_rows(matrix_bytes(GGML_Q4_0, N, K), [&] {
+    return host_rows(matrix_bytes(GGML_Q4_0, N, K), [&] {
       std::vector<float> v((size_t)N * K);
       const uint16_t* b = (const uint16_t*)t.data;
 #pragma omp parallel for
@@ -196,10 +214,265 @@
         for (int c = 0; c < K; ++c) v[(size_t)r * K + c] = bf16_to_f32(b[(size_t)r * Kf + k0 + c]);
       return quantize_rows_q4_0(v.data(), N, K);
     });
+  }
+  GpuWeight dfl_w(const std::string& n, int k0 = 0, int Kc = 0) {
+    int N = 0, K = 0;
+    const HostRows q = dfl_w_q4(n, N, K, k0, Kc);
     return make_weight(GGML_Q4_0, q.data(), q.size(), N, K);
+  }
+  // Sub-buffer view of rows [row0, row0 + N) inside a stacked upload_padded buffer (no duplicate W8 allocation).
+  GpuWeight dfl_view(const GpuWeight& stack, int row0, int N, uint32_t type, int K) {
+    GpuWeight w;
+    w.type = type;
+    w.N = N;
+    w.K = K;
+    w.role = kRoles - 1;
+    w.iq3t = stack.iq3t;
+    w.host = stack.host;
+    w.gemm_qtype = stack.gemm_qtype;
+    w.w8_mins = stack.w8_mins;
+    if (stack.raw) {
+      const size_t sbr = (size_t)K / 256 * raw_padded_sb_bytes(type);
+      cl_buffer_region reg{(size_t)row0 * sbr, (size_t)N * sbr + kRawSlack};
+      cl_int err;
+      cl_mem vm = clCreateSubBuffer(stack.raw, CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err);
+      CL_CHECK(err);
+      mems_.push_back(vm);
+      w.raw = vm;
+    }
+    stage_need_q_[w.role] = std::max(stage_need_q_[w.role], w8_bytes_q(N, K));
+    stage_need_h_[w.role] = std::max(stage_need_h_[w.role], w8_bytes_h(N, K));
+    return w;
+  }
+  GpuWeight dfl_upload_stack(uint32_t type, const uint8_t* data, size_t nbytes, int N, int K) {
+    return make_weight(type, data, nbytes, N, K);
+  }
+  void load_dflash_gguf(const std::string& path) {
+    dfl_close();
+    dfl_tl_.clear();
+    dfl_fc_.clear();
+    dfl_l_.clear();
+    struct DflGuard {
+      Engine& e;
+      bool armed = true;
+      ~DflGuard() {
+        if (!armed) return;
+        e.dfl_close();
+        e.dfl_tl_.clear();
+        e.dfl_fc_.clear();
+        e.dfl_l_.clear();
+      }
+    } guard{*this};
+    dfl_gf_ = std::make_unique<GgufFile>(path);
+    const GgufFile& g = *dfl_gf_;
+    if (g.get_str("general.architecture", "") != "dflash")
+      throw std::runtime_error("DFlash: " + path + " is not a dflash GGUF");
+    if (!g.find("selector_hidden.weight") || !g.find("selector_predecessor.weight") ||
+        !g.find("selector_successor.weight"))
+      throw std::runtime_error("DFlash: " + path + " is not a DFlash2 drafter (missing selector tensors)");
+    const int E = hp.n_embd;
+    if (g.get_int("dflash.embedding_length", 0) != E || g.get_int("dflash.attention.key_length", 128) != 128 ||
+        g.get_int("dflash.attention.value_length", 128) != 128)
+      throw std::runtime_error("DFlash: drafter does not match this model");
+    dfl_B_ = (int)g.get_int("dflash.block_size", 8);
+    dfl_K_ = (int)g.get_int("dflash.conv_kernel_size", 2);
+    dfl_G_ = (int)g.get_int("dflash.conv_group_size", 16);
+    dfl_mask_ = (int)g.get_int("tokenizer.ggml.mask_token_id", g.get_int("dflash.mask_token_id", 0));
+    dfl_topk_ = (int)g.get_int("dflash.selector_top_k", 16);
+    dfl_rank_ = (int)g.get_int("dflash.selector_rank", 256);
+    dfl_nh_ = (int)g.get_int("dflash.attention.head_count", 0);
+    dfl_nkv_ = (int)g.get_int("dflash.attention.head_count_kv", 0);
+    dfl_F_ = (int)g.get_int("dflash.feed_forward_length", 0);
+    const int nl = (int)g.get_int("dflash.block_count", 0);
+    const int64_t sw = g.get_int("dflash.attention.sliding_window", 2048);
+    dfl_win_ = sw > 0 ? (int)std::min<int64_t>(sw, dfl_R_ - 64) : 2048;
+    dfl_causal_ = g.get_int("dflash.is_causal", 0) != 0;
+    dfl_eps_ = (float)g.get_float("dflash.attention.layer_norm_rms_epsilon", 1e-6);
+    dfl_theta_ = (float)g.get_float("dflash.rope.freq_base", 1e7);
+    const auto* tl = g.get_ints("dflash.target_layers");
+    if (!tl || tl->empty()) throw std::runtime_error("DFlash: missing dflash.target_layers in " + path);
+    dfl_tl_.clear();
+    // (GGUF dflash.target_layers is 1-based input-to-layer index; dfl_capture records output of layer x - 1)
+    for (int64_t x : *tl) {
+      if (x < 1 || x > hp.n_layer) throw std::runtime_error("DFlash: target layer out of range");
+      dfl_tl_.push_back((int)(x - 1));
+    }
+    if (nl < 1 || nl > 64 || dfl_B_ < 2 || dfl_B_ > 16 || dfl_K_ != 2 || E % dfl_G_ || dfl_F_ % 256 ||
+        dfl_win_ < 1 || dfl_win_ + 64 > dfl_R_ || dfl_nh_ <= 0 || dfl_nkv_ <= 0 || dfl_nh_ % dfl_nkv_ ||
+        dfl_nh_ * 128 > 8192 || dfl_topk_ < 1 || dfl_topk_ > 64 || dfl_rank_ < 1 || dfl_rank_ > 1024 ||
+        dfl_mask_ < 0 || dfl_mask_ >= hp.n_vocab)
+      throw std::runtime_error("DFlash: unsupported drafter configuration");
+    auto gvec = [&](const std::string& n, uint64_t expect_n) {
+      const GgufTensor& t = g.get(n);
+      uint64_t ne = 1;
+      for (uint64_t d : t.dims) ne *= d;
+      if (expect_n && ne != expect_n) throw std::runtime_error("DFlash: unexpected shape for " + n);
+      if (t.type == GGML_F32) return buf((size_t)ne * 4, t.data);
+      std::vector<float> v((size_t)ne);
+      dequant_row(t.type, t.data, (int)ne, v.data());
+      return buf((size_t)ne * 4, v.data());
+    };
+    auto gw = [&](const std::string& n, int eN, int eK) {
+      const GgufTensor& t = g.get(n);
+      if (t.dims.size() != 2 || t.dims[0] != (uint64_t)eK || t.dims[1] != (uint64_t)eN)
+        throw std::runtime_error("DFlash: unexpected matrix shape for " + n);
+      if (float_type(t.type)) {
+        std::vector<float> v((size_t)eN * eK);
+        const size_t rb = t.nbytes / (size_t)eN;
+#pragma omp parallel for
+        for (int r = 0; r < eN; ++r) dequant_row(t.type, t.data + (size_t)r * rb, eK, &v[(size_t)r * eK]);
+        auto q = quantize_rows_q4_0(v.data(), eN, eK);
+        return make_weight(GGML_Q4_0, q.data(), q.size(), eN, eK);
+      }
+      return make_weight(t.type, t.data, t.nbytes, eN, eK);
+    };
+    {
+      const GgufTensor& fc = g.get("fc.weight");
+      const size_t nt = dfl_tl_.size();
+      if (fc.dims.size() != 2 || fc.dims[0] != (uint64_t)nt * (uint64_t)E || fc.dims[1] != (uint64_t)E)
+        throw std::runtime_error("DFlash: unexpected fc.weight shape");
+      const size_t rb = fc.nbytes / (size_t)E, sb = rb / nt;
+      if (rb * (size_t)E != fc.nbytes || sb * nt != rb)
+        throw std::runtime_error("DFlash: fc.weight row stride is not divisible by target layer count");
+      std::vector<uint8_t> sub((size_t)E * sb);
+      for (size_t i = 0; i < nt; ++i) {
+        for (int r = 0; r < E; ++r)
+          memcpy(sub.data() + (size_t)r * sb, fc.data + (size_t)r * rb + i * sb, sb);
+        if (float_type(fc.type)) {
+          std::vector<float> v((size_t)E * E);
+#pragma omp parallel for
+          for (int r = 0; r < E; ++r) dequant_row(fc.type, sub.data() + (size_t)r * sb, E, &v[(size_t)r * E]);
+          auto q = quantize_rows_q4_0(v.data(), E, E);
+          dfl_fc_.push_back(make_weight(GGML_Q4_0, q.data(), q.size(), E, E));
+        } else {
+          dfl_fc_.push_back(make_weight(fc.type, sub.data(), sub.size(), E, E));
+        }
+      }
+    }
+    dfl_hnorm_ = gvec("enc.output_norm.weight", (uint64_t)E);
+    dfl_norm_ = gvec("output_norm.weight", (uint64_t)E);
+    dfl_hproj_ = gw("selector_hidden.weight", dfl_rank_, E);
+    dfl_pred_t_ = &g.get("selector_predecessor.weight");
+    dfl_succ_t_ = &g.get("selector_successor.weight");
+    for (const GgufTensor* cb : {dfl_pred_t_, dfl_succ_t_})
+      if (cb->dims.size() != 2 || cb->dims[0] != (uint64_t)dfl_rank_ || cb->dims[1] < (uint64_t)hp.n_vocab)
+        throw std::runtime_error("DFlash: " + cb->name + " does not match the model's vocabulary and the rank");
+    const GgufTensor& cb0 = g.get("blk.0.attn_conv_base");
+    dfl_base_2side_ = cb0.dims.size() == 3 && cb0.dims[2] == 2;
+    const uint64_t cbe = (uint64_t)(dfl_base_2side_ ? 2 : 1) * (uint64_t)dfl_K_ * (uint64_t)E;
+    const int ldd = 2 * dfl_K_ * (E / dfl_G_);
+    dfl_l_.resize(nl);
+    for (int l = 0; l < nl; ++l) {
+      DflLayer& D = dfl_l_[l];
+      const std::string p = "blk." + std::to_string(l) + ".";
+      const GgufTensor& tq = g.get(p + "attn_q.weight");
+      const GgufTensor& tk = g.get(p + "attn_k.weight");
+      const GgufTensor& tv = g.get(p + "attn_v.weight");
+      const int QW = dfl_nh_ * 128, KW = dfl_nkv_ * 128;
+      auto chk_mat = [&](const GgufTensor& t, int eN, int eK, const std::string& nm) {
+        if (t.dims.size() != 2 || t.dims[0] != (uint64_t)eK || t.dims[1] != (uint64_t)eN)
+          throw std::runtime_error("DFlash: unexpected matrix shape for " + nm);
+      };
+      chk_mat(tq, QW, E, p + "attn_q.weight");
+      chk_mat(tk, KW, E, p + "attn_k.weight");
+      chk_mat(tv, KW, E, p + "attn_v.weight");
+      const bool qkv_flt = float_type(tq.type) && float_type(tk.type) && float_type(tv.type);
+      const bool qkv_same = !qkv_flt && !float_type(tq.type) && tq.type == tk.type && tq.type == tv.type;
+      if ((qkv_flt || qkv_same) && E % 256 == 0) {
+        const uint32_t st = qkv_flt ? GGML_Q4_0 : tq.type;
+        const size_t total = qkv_flt ? matrix_bytes(GGML_Q4_0, QW + 2 * KW, E) : tq.nbytes + tk.nbytes + tv.nbytes;
+        const HostRows cat = host_rows(total, [&] {
+          std::vector<uint8_t> buf_c;
+          buf_c.reserve(total);
+          auto append = [&](const GgufTensor& t, int eN) {
+            if (qkv_flt) {
+              std::vector<float> v((size_t)eN * E);
+              const size_t rb = t.nbytes / (size_t)eN;
+#pragma omp parallel for
+              for (int r = 0; r < eN; ++r) dequant_row(t.type, t.data + (size_t)r * rb, E, &v[(size_t)r * E]);
+              auto q = quantize_rows_q4_0(v.data(), eN, E);
+              buf_c.insert(buf_c.end(), q.begin(), q.end());
+            } else {
+              buf_c.insert(buf_c.end(), t.data, t.data + t.nbytes);
+            }
+          };
+          append(tq, QW);
+          append(tk, KW);
+          append(tv, KW);
+          return buf_c;
+        });
+        D.qkv = dfl_upload_stack(st, cat.data(), cat.size(), QW + 2 * KW, E);
+        D.q = dfl_view(D.qkv, 0, QW, st, E);
+        D.k = dfl_view(D.qkv, QW, KW, st, E);
+        D.v = dfl_view(D.qkv, QW + KW, KW, st, E);
+      } else {
+        D.q = gw(p + "attn_q.weight", QW, E);
+        D.k = gw(p + "attn_k.weight", KW, E);
+        D.v = gw(p + "attn_v.weight", KW, E);
+      }
+      D.o = gw(p + "attn_output.weight", E, QW);
+      const GgufTensor& tg = g.get(p + "ffn_gate.weight");
+      const GgufTensor& tu = g.get(p + "ffn_up.weight");
+      chk_mat(tg, dfl_F_, E, p + "ffn_gate.weight");
+      chk_mat(tu, dfl_F_, E, p + "ffn_up.weight");
+      const bool gu_flt = float_type(tg.type) && float_type(tu.type);
+      const bool gu_same = !gu_flt && !float_type(tg.type) && tg.type == tu.type;
+      if ((gu_flt || gu_same) && E % 256 == 0) {
+        const uint32_t st = gu_flt ? GGML_Q4_0 : tg.type;
+        const size_t total = gu_flt ? matrix_bytes(GGML_Q4_0, 2 * dfl_F_, E) : tg.nbytes + tu.nbytes;
+        const HostRows cat = host_rows(total, [&] {
+          std::vector<uint8_t> buf_c;
+          buf_c.reserve(total);
+          auto append = [&](const GgufTensor& t, int eN) {
+            if (gu_flt) {
+              std::vector<float> v((size_t)eN * E);
+              const size_t rb = t.nbytes / (size_t)eN;
+#pragma omp parallel for
+              for (int r = 0; r < eN; ++r) dequant_row(t.type, t.data + (size_t)r * rb, E, &v[(size_t)r * E]);
+              auto q = quantize_rows_q4_0(v.data(), eN, E);
+              buf_c.insert(buf_c.end(), q.begin(), q.end());
+            } else {
+              buf_c.insert(buf_c.end(), t.data, t.data + t.nbytes);
+            }
+          };
+          append(tg, dfl_F_);
+          append(tu, dfl_F_);
+          return buf_c;
+        });
+        D.gu = dfl_upload_stack(st, cat.data(), cat.size(), 2 * dfl_F_, E);
+      } else {
+        D.gate = gw(p + "ffn_gate.weight", dfl_F_, E);
+        D.up = gw(p + "ffn_up.weight", dfl_F_, E);
+      }
+      D.down = gw(p + "ffn_down.weight", E, dfl_F_);
+      D.akp = gw(p + "attn_conv_proj.weight", ldd, E);
+      D.mkp = gw(p + "ffn_conv_proj.weight", ldd, E);
+      D.in_norm = gvec(p + "attn_norm.weight", (uint64_t)E);
+      D.post_norm = gvec(p + "ffn_norm.weight", (uint64_t)E);
+      D.qn = gvec(p + "attn_q_norm.weight", 128);
+      D.kn = gvec(p + "attn_k_norm.weight", 128);
+      D.abase = gvec(p + "attn_conv_base", cbe);
+      D.mbase = gvec(p + "ffn_conv_base", cbe);
+      const size_t rb = (size_t)dfl_R_ * dfl_nkv_ * 128 * 2;  // (FP16 context rings)
+      D.rk = buf(rb);
+      D.rv = buf(rb);
+      fill(D.rk, rb);
+      fill(D.rv, rb);
+      clFinish(cl_.queue);
+    }
+    guard.armed = false;
+    has_mtp = dfl_ = true;
+    if (!opt.dry)
+      zlog::eprintf("DFlash2 drafter: %d layers, block %d%s, %zu target layers, %s\n", nl, dfl_B_,
+                    dfl_causal_ ? " (causal)" : "", dfl_tl_.size(), path.c_str());
   }
   void load_dflash(std::string path) {
     namespace fs = std::filesystem;
+    {
+      std::string ext = fs::path(path).extension().string();
+      for (char& c : ext) c = (char)tolower((unsigned char)c);
+      if (ext == ".gguf") return load_dflash_gguf(path);
+    }
     if (fs::is_directory(path)) path = (fs::path(path) / "model.safetensors").string();
     const std::string cfgp = (fs::path(path).parent_path() / "config.json").string();
     const Json cfg = Json::parse(read_file(cfgp));
@@ -207,7 +480,7 @@
     const int E = hp.n_embd;
     if (cfg["hidden_size"].as_int() != E || cfg["head_dim"].as_int() != 128 || !dc.is_object())
       throw std::runtime_error("DFlash: drafter does not match this model");
-    dfl_B_ = (int)dc["block_size"].as_int(8);
+    dfl_B_ = (int)(dc["block_size"].is_number() ? dc["block_size"].as_int(8) : cfg["block_size"].as_int(8));
     dfl_K_ = (int)dc["conv_kernel_size"].as_int(2);
     dfl_G_ = (int)dc["conv_group_size"].as_int(16);
     dfl_mask_ = (int)dc["mask_token_id"].as_int(0);
@@ -245,12 +518,50 @@
     for (int l = 0; l < nl; ++l) {
       DflLayer& D = dfl_l_[l];
       const std::string p = "layers." + std::to_string(l) + ".";
-      D.q = dfl_w(p + "self_attn.q_proj.weight");
-      D.k = dfl_w(p + "self_attn.k_proj.weight");
-      D.v = dfl_w(p + "self_attn.v_proj.weight");
+      int qN = 0, qK = 0, kN = 0, kK = 0, vN = 0, vK = 0, gN = 0, gK = 0, uN = 0, uK = 0;
+      const HostRows qh = dfl_w_q4(p + "self_attn.q_proj.weight", qN, qK);
+      const HostRows kh = dfl_w_q4(p + "self_attn.k_proj.weight", kN, kK);
+      const HostRows vh = dfl_w_q4(p + "self_attn.v_proj.weight", vN, vK);
+      if (qN != dfl_nh_ * 128 || kN != dfl_nkv_ * 128 || vN != dfl_nkv_ * 128 || qK != E || kK != E || vK != E)
+        throw std::runtime_error("DFlash: unexpected layer shape");
+      if (E % 256 == 0) {
+        const size_t total = qh.size() + kh.size() + vh.size();
+        const HostRows cat = host_rows(total, [&] {
+          std::vector<uint8_t> c;
+          c.reserve(total);
+          c.insert(c.end(), qh.data(), qh.data() + qh.size());
+          c.insert(c.end(), kh.data(), kh.data() + kh.size());
+          c.insert(c.end(), vh.data(), vh.data() + vh.size());
+          return c;
+        });
+        D.qkv = dfl_upload_stack(GGML_Q4_0, cat.data(), cat.size(), qN + kN + vN, E);
+        D.q = dfl_view(D.qkv, 0, qN, GGML_Q4_0, E);
+        D.k = dfl_view(D.qkv, qN, kN, GGML_Q4_0, E);
+        D.v = dfl_view(D.qkv, qN + kN, vN, GGML_Q4_0, E);
+      } else {
+        D.q = make_weight(GGML_Q4_0, qh.data(), qh.size(), qN, qK);
+        D.k = make_weight(GGML_Q4_0, kh.data(), kh.size(), kN, kK);
+        D.v = make_weight(GGML_Q4_0, vh.data(), vh.size(), vN, vK);
+      }
       D.o = dfl_w(p + "self_attn.o_proj.weight");
-      D.gate = dfl_w(p + "mlp.gate_proj.weight");
-      D.up = dfl_w(p + "mlp.up_proj.weight");
+      const HostRows gh = dfl_w_q4(p + "mlp.gate_proj.weight", gN, gK);
+      const HostRows uh = dfl_w_q4(p + "mlp.up_proj.weight", uN, uK);
+      if (gN != dfl_F_ || uN != dfl_F_ || gK != E || uK != E)
+        throw std::runtime_error("DFlash: unexpected layer shape");
+      if (E % 256 == 0) {
+        const size_t total = gh.size() + uh.size();
+        const HostRows cat = host_rows(total, [&] {
+          std::vector<uint8_t> c;
+          c.reserve(total);
+          c.insert(c.end(), gh.data(), gh.data() + gh.size());
+          c.insert(c.end(), uh.data(), uh.data() + uh.size());
+          return c;
+        });
+        D.gu = dfl_upload_stack(GGML_Q4_0, cat.data(), cat.size(), gN + uN, E);
+      } else {
+        D.gate = make_weight(GGML_Q4_0, gh.data(), gh.size(), gN, gK);
+        D.up = make_weight(GGML_Q4_0, uh.data(), uh.size(), uN, uK);
+      }
       D.down = dfl_w(p + "mlp.down_proj.weight");
       D.akp = dfl_w(p + "attention_conv.kernel_projection.weight");
       D.mkp = dfl_w(p + "mlp_conv.kernel_projection.weight");
@@ -260,18 +571,59 @@
       D.kn = dfl_vec(p + "self_attn.k_norm.weight");
       D.abase = dfl_vec(p + "attention_conv.base_kernel");
       D.mbase = dfl_vec(p + "mlp_conv.base_kernel");
-      const size_t rb = (size_t)dfl_R_ * dfl_nkv_ * 128 * 4;
+      const size_t rb = (size_t)dfl_R_ * dfl_nkv_ * 128 * 2;  // (FP16 context rings)
       D.rk = buf(rb);
       D.rv = buf(rb);
       fill(D.rk, rb);
       fill(D.rv, rb);
-      if (D.q.N != dfl_nh_ * 128 || D.k.N != dfl_nkv_ * 128 || D.akp.N != 2 * dfl_K_ * (E / dfl_G_) || D.gate.N != dfl_F_)
+      if (D.akp.N != 2 * dfl_K_ * (E / dfl_G_))
         throw std::runtime_error("DFlash: unexpected layer shape");
       clFinish(cl_.queue);
     }
     has_mtp = dfl_ = true;
-    zlog::eprintf("DFlash2 drafter: %d layers, block %d%s, %zu target layers, %s\n", nl, dfl_B_,
-                  dfl_causal_ ? " (causal)" : "", dfl_tl_.size(), path.c_str());
+    if (!opt.dry)
+      zlog::eprintf("DFlash2 drafter: %d layers, block %d%s, %zu target layers, %s\n", nl, dfl_B_,
+                    dfl_causal_ ? " (causal)" : "", dfl_tl_.size(), path.c_str());
+  }
+  // Upload selector codebooks to FP16 GPU buffers for zero-readback GPU top-K + candidate selection.
+  void dfl_upload_selector() {
+    if (dfl_topk_ > 64 || dfl_rank_ > 1024) return;
+    if (!dfl_pred_t_ && !dfl_pred_) return;
+    if (!dfl_succ_t_ && !dfl_succ_) return;
+    const int V = hp.n_vocab, rk = dfl_rank_, nd = std::min(dfl_B_ - 1, kMaxDrafts);
+    const bool use_dh = dfl_head_on();
+    const int dv = use_dh ? draft_head_.N : V;
+    auto upload_cb = [&](cl_mem& dst, const GgufTensor* gt, const uint16_t* bf, int rows, bool map_ids) {
+      dst = buf((size_t)rows * rk * 2);
+      if (opt.dry || !dst) return;
+      const size_t rb = gt ? gt->nbytes / (size_t)gt->dims[1] : 0;
+      std::vector<float> f((size_t)rk);
+      std::vector<uint16_t> h((size_t)std::min(4096, rows) * rk);
+      for (int c0 = 0; c0 < rows; c0 += 4096) {
+        const int n = std::min(4096, rows - c0);
+        for (int c = 0; c < n; ++c) {
+          const int tok_i = map_ids ? draft_ids_[c0 + c] : (c0 + c);
+          if (gt) {
+            dequant_row(gt->type, gt->data + (size_t)tok_i * rb, rk, f.data());
+            for (int r = 0; r < rk; ++r) h[(size_t)c * rk + r] = f32_to_fp16(f[r]);
+          } else {
+            const uint16_t* src = bf + (size_t)tok_i * rk;
+            for (int r = 0; r < rk; ++r) h[(size_t)c * rk + r] = f32_to_fp16(bf16_to_f32(src[r]));
+          }
+        }
+        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dst, CL_TRUE, (size_t)c0 * rk * 2, (size_t)n * rk * 2, h.data(), 0,
+                                      nullptr, nullptr));
+      }
+    };
+    upload_cb(dfl_pred_g_, dfl_pred_t_, dfl_pred_, V, false);
+    upload_cb(dfl_succ_g_, dfl_succ_t_, dfl_succ_, dv, use_dh);
+    if (use_dh) dfl_ids_map_g_ = buf((size_t)dv * 4, draft_ids_.data());
+    dfl_cidx_ = buf((size_t)nd * 64 * 4);
+    dfl_cval_ = buf((size_t)nd * 64 * 4);
+    dfl_rmx_ = buf((size_t)nd * 4);
+    dfl_rz_ = buf((size_t)nd * 4);
+    dfl_prev_ = buf(4);
+    dfl_res_ = buf(2 * 16 * 4);
   }
   void dfl_buffers() {
     const int E = hp.n_embd, M = max_chunk;
@@ -286,12 +638,20 @@
     dfl_o_ = buf(R * dfl_nh_ * 128 * 4);
     dfl_k_ = buf(R * dfl_nkv_ * 128 * 4);
     dfl_v_ = buf(R * dfl_nkv_ * 128 * 4);
+    dfl_qkv_ = buf(R * (dfl_nh_ + 2 * dfl_nkv_) * 128 * 4);
+    dfl_part_ = buf((size_t)dfl_B_ * dfl_nh_ * kDflMaxSplits * (128 + 2) * 4);
     dfl_gu_ = buf(R * 2 * dfl_F_ * 4);
     dfl_hp_ = buf(R * dfl_rank_ * 4);
     dfl_ck_ = buf((size_t)M * dfl_nkv_ * 128 * 4);
     dfl_cv_ = buf((size_t)M * dfl_nkv_ * 128 * 4);
-    dfl_lg_.resize((size_t)(dfl_B_ - 1) * hp.n_vocab);
-    dfl_hph_.resize((size_t)(dfl_B_ - 1) * dfl_rank_);
+    const int nd = std::min(dfl_B_ - 1, kMaxDrafts);
+    dfl_lg_.resize((size_t)nd * hp.n_vocab);
+    dfl_hph_.resize((size_t)nd * dfl_rank_);
+    dfl_upload_selector();
+    if (!opt.dry) {
+      dfl_x_h_ = (float*)zrt::host_alloc((size_t)2 * R * E * 4);
+      host_ptrs_.push_back(dfl_x_h_);
+    }
   }
   // the positions whose features this pass keeps: the last dfl_win_ of [p0, p0 + n)
   void dfl_window(int p0, int n) {
@@ -315,6 +675,8 @@
     if (it == dfl_tl_.end() || pos + T <= dfl_cap_lo_ || pos < dfl_cap_base_) return;
     const int v = (pos - dfl_cap_base_) / max_chunk, li = (int)(it - dfl_tl_.begin());
     if (v >= (int)dfl_acc_.size()) return;
+    struct Q2Off { bool& f; bool was; ~Q2Off() { f = was; } } q2_keep{q2_off_, q2_off_};  // (drafter: one pass)
+    q2_off_ = true;
     // (a prompt in passes of 8 rows, see forward: each pass at its rows of the chunk's accumulator)
     const int r = pos - dfl_cap_base_ - v * max_chunk;
     const int a32 = act32_for(false);
@@ -325,6 +687,8 @@
   // the context K / V of rows r0 .. r0 + n of accumulator v (positions p0 ..) into every drafter layer's ring
   void dfl_commit(int v, int r0, int n, int p0, cl_mem src = nullptr) {
     if (n <= 0) return;
+    struct Q2Off { bool& f; bool was; ~Q2Off() { f = was; } } q2_keep{q2_off_, q2_off_};  // (drafter: one pass)
+    q2_off_ = true;
     if (!src) src = dfl_acc_[v];
     const int saved = cur_T_, E = hp.n_embd, KW = dfl_nkv_ * 128;
     for (int c0 = 0; c0 < n; c0 += max_chunk) {
@@ -343,17 +707,17 @@
       for (auto& D : dfl_l_) {
         linear("dfl_ctx", D.k, Mp, dfl_ck_, KW, 0, 0, a32);
         linear("dfl_ctx", D.v, Mp, dfl_cv_, KW, 0, 0, a32);
+        if (!k_dfl_norm_rope_) k_dfl_norm_rope_ = kernel("ops", "", "dfl_norm_rope");
+        if (!k_dfl_kv_store_) k_dfl_kv_store_ = kernel("ops", "", "dfl_kv_store");
         {
-          cl_kernel k = kernel("ops", "", "dfl_norm_rope");
-          set_args(k, 0, dfl_ck_, kw, D.kn, eps, pp, ts);
+          set_args(k_dfl_norm_rope_, 0, dfl_ck_, kw, D.kn, eps, pp, ts);
           size_t gws[2] = {(size_t)16 * dfl_nkv_, (size_t)T}, lws[2] = {16, 1};
-          run("dfl_ctx", k, 2, gws, lws);
+          run("dfl_ctx", k_dfl_norm_rope_, 2, gws, lws);
         }
         {
-          cl_kernel k = kernel("ops", "", "dfl_kv_store");
-          set_args(k, 0, dfl_ck_, dfl_cv_, kw, pp, R, D.rk, D.rv);
+          set_args(k_dfl_kv_store_, 0, dfl_ck_, dfl_cv_, kw, pp, R, D.rk, D.rv);
           size_t gws[2] = {(size_t)KW, (size_t)T};
-          run("dfl_ctx", k, 2, gws, nullptr);
+          run("dfl_ctx", k_dfl_kv_store_, 2, gws, nullptr);
         }
       }
     }
@@ -370,8 +734,9 @@
   }
   void dfl_conv(cl_mem x, cl_mem base, int half_, cl_mem out, int rows) {
     cl_kernel k = kernel("ops", "", "dfl_conv");
+    cl_mem b = dfl_base_2side_ && half_ == 1 ? from(base, (size_t)dfl_K_ * hp.n_embd * 4) : base;
     int ldd = 2 * dfl_K_ * (hp.n_embd / dfl_G_), h = half_, E = hp.n_embd, G = dfl_G_, K = dfl_K_;
-    set_args(k, 0, x, dfl_dyn_, ldd, h, base, E, G, K, out);
+    set_args(k, 0, x, dfl_dyn_, ldd, h, b, E, G, K, out);
     size_t gws[2] = {(size_t)E, (size_t)rows};
     run("dfl", k, 2, gws, nullptr);
   }
@@ -417,49 +782,80 @@
   bool last_draft_dflash() const { return dfl_used_; }  // the drafts of the last mtp_draft came from DFlash2
  private:
   std::vector<int> dflash_draft(int tok, int max_drafts) {
+    struct Q2Off { bool& f; bool was; ~Q2Off() { f = was; } } q2_keep{q2_off_, q2_off_};  // (drafter: one pass)
+    q2_off_ = true;
     const int E = hp.n_embd, B = dfl_B_, saved = cur_T_, start = pos, V = hp.n_vocab, F = dfl_F_;
-    const int QW = dfl_nh_ * 128, KW = dfl_nkv_ * 128, ldd = 2 * dfl_K_ * (E / dfl_G_);
+    const int QW = dfl_nh_ * 128, KW = dfl_nkv_ * 128, QKVW = QW + 2 * KW, ldd = 2 * dfl_K_ * (E / dfl_G_);
     cur_T_ = B;
     {
+      if (!dfl_x_h_) {
+        dfl_x_h_ = (float*)zrt::host_alloc((size_t)2 * 16 * E * 4);
+        host_ptrs_.push_back(dfl_x_h_);
+      }
+      float* const dst = dfl_x_h_ + (size_t)(dfl_x_half_ ^= 1) * 16 * E;
       const size_t rb = tok_embd_->nbytes / hp.n_vocab;
       for (int r = 0; r < B; ++r) {
         const int t = r == 0 ? tok : dfl_mask_;
-        dequant_row(tok_embd_->type, tok_embd_->data + (size_t)t * rb, E, &x_host_[(size_t)r * E]);
+        dequant_row(tok_embd_->type, tok_embd_->data + (size_t)t * rb, E, &dst[(size_t)r * E]);
       }
-      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dfl_x_, CL_TRUE, 0, (size_t)B * E * 4, x_host_.data(), 0, nullptr, nullptr));
+      ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), dfl_x_->ptr, dst, (size_t)B * E * 4, nullptr, 0, nullptr));
     }
+    if (!k_dfl_norm_rope_) k_dfl_norm_rope_ = kernel("ops", "", "dfl_norm_rope");
+    if (!k_dfl_attn_) k_dfl_attn_ = kernel("ops", "", "dfl_attn");
+    if (!k_dfl_attn_comb_) k_dfl_attn_comb_ = kernel("ops", "", "dfl_attn_comb");
     float eps = dfl_eps_, ts = std::pow(dfl_theta_, -2.0f / 128);
+    const int hpg = dfl_nh_ / dfl_nkv_;
+    const int n_qblk = (B * hpg + 15) / 16;
+    const int lo_min = std::max(0, start - dfl_win_ + 1);
+    const int nk_max = (start - lo_min) + B;
+    int ns = 1, split_k = ((nk_max + 15) / 16) * 16;
+    if (nk_max >= 256) {
+      const int want_ns = std::min(kDflMaxSplits, std::max(1, (nk_max + 127) / 128));
+      split_k = ((nk_max + want_ns - 1) / want_ns + 15) / 16 * 16;
+      ns = std::max(1, (nk_max + split_k - 1) / split_k);
+    }
     for (auto& D : dfl_l_) {
       // attention, wrapped in the conv: prepare (input), finish (output) with the second half of its dynamic kernel
       dfl_norm(dfl_x_, 0, D.in_norm, B, dfl_h_);
       linear("dfl", D.akp, 16, dfl_dyn_, ldd, 0, 0, true);
       dfl_conv(dfl_h_, D.abase, 0, dfl_t_, B);
       quant_rows(dfl_t_, E, 16, B, 1);
-      linear("dfl", D.q, 16, dfl_q_, QW, 0, 0, true);
-      linear("dfl", D.k, 16, dfl_k_, KW, 0, 0, true);
-      linear("dfl", D.v, 16, dfl_v_, KW, 0, 0, true);
-      {
-        cl_kernel k = kernel("ops", "", "dfl_norm_rope");
-        int ld = QW, p0 = start;
-        set_args(k, 0, dfl_q_, ld, D.qn, eps, p0, ts);
-        size_t gws[2] = {(size_t)16 * dfl_nh_, (size_t)B}, lws[2] = {16, 1};
-        run("dfl", k, 2, gws, lws);
-        int ldk = KW;
-        set_args(k, 0, dfl_k_, ldk, D.kn, eps, p0, ts);
-        size_t g2[2] = {(size_t)16 * dfl_nkv_, (size_t)B};
-        run("dfl", k, 2, g2, lws);
+      cl_mem q_buf = dfl_q_, kb_buf = dfl_k_, vb_buf = dfl_v_;
+      int ldq = QW, ldkv = KW;
+      if (D.qkv.raw) {
+        linear("dfl", D.qkv, 16, dfl_qkv_, QKVW, 0, 0, true);
+        q_buf = dfl_qkv_;
+        kb_buf = from(dfl_qkv_, (size_t)QW * 4);
+        vb_buf = from(dfl_qkv_, (size_t)(QW + KW) * 4);
+        ldq = ldkv = QKVW;
+      } else {
+        linear("dfl", D.q, 16, dfl_q_, QW, 0, 0, true);
+        linear("dfl", D.k, 16, dfl_k_, KW, 0, 0, true);
+        linear("dfl", D.v, 16, dfl_v_, KW, 0, 0, true);
       }
       {
-        cl_kernel k = kernel("ops", "", "dfl_attn");
+        int p0 = start;
+        set_args(k_dfl_norm_rope_, 0, q_buf, ldq, D.qn, eps, p0, ts);
+        size_t gws[2] = {(size_t)16 * dfl_nh_, (size_t)B}, lws[2] = {16, 1};
+        run("dfl", k_dfl_norm_rope_, 2, gws, lws);
+        set_args(k_dfl_norm_rope_, 0, kb_buf, ldkv, D.kn, eps, p0, ts);
+        size_t g2[2] = {(size_t)16 * dfl_nkv_, (size_t)B};
+        run("dfl", k_dfl_norm_rope_, 2, g2, lws);
+      }
+      {
         int R = dfl_R_, st = start, rows = B, win = dfl_win_, nh = dfl_nh_, nkv = dfl_nkv_;
         int causal = dfl_causal_ ? 1 : 0;
-        if (win - 1 + rows > 4096 + 64)  // (dfl_attn keeps up to win - 1 context + rows scores in local memory)
-          throw std::runtime_error("dfl_attn: window " + std::to_string(win) + " + " + std::to_string(rows) + " rows exceed its 4160 scores");
         if (win - 1 > R)  // (the context ring holds R positions: an older one would already be overwritten)
           throw std::runtime_error("dfl_attn: window " + std::to_string(win) + " is longer than the context ring (" + std::to_string(R) + ")");
-        set_args(k, 0, dfl_q_, dfl_k_, dfl_v_, D.rk, D.rv, R, st, rows, win, nh, nkv, dfl_o_, causal);
-        size_t gws[2] = {128, (size_t)B * dfl_nh_}, lws[2] = {128, 1};
-        run("dfl", k, 2, gws, lws);
+        set_args(k_dfl_attn_, 0, q_buf, ldq, kb_buf, vb_buf, ldkv, D.rk, D.rv, R, st, rows, win, nh, nkv, dfl_o_,
+                 causal, dfl_part_, ns, split_k);
+        size_t gws[3] = {(size_t)256 * n_qblk, (size_t)dfl_nkv_, (size_t)ns}, lws[3] = {256, 1, 1};
+        run("dfl", k_dfl_attn_, 3, gws, lws);
+        if (ns > 1) {
+          set_args(k_dfl_attn_comb_, 0, dfl_part_, ns, dfl_o_);
+          size_t gc[2] = {16, (size_t)B * dfl_nh_}, lc[2] = {16, 1};
+          run("dfl", k_dfl_attn_comb_, 2, gc, lc);
+        }
       }
       quant_rows(dfl_o_, QW, 16, B, 1);
       linear("dfl", D.o, 16, dfl_t_, E, 0, 0, true);
@@ -470,8 +866,12 @@
       linear("dfl", D.mkp, 16, dfl_dyn_, ldd, 0, 0, true);
       dfl_conv(dfl_h_, D.mbase, 0, dfl_t_, B);
       quant_rows(dfl_t_, E, 16, B, 1);
-      linear("dfl", D.gate, 16, dfl_gu_, 2 * F, 0, 0, true);
-      linear("dfl", D.up, 16, dfl_gu_, 2 * F, F, 0, true);
+      if (D.gu.raw) {
+        linear("dfl", D.gu, 16, dfl_gu_, 2 * F, 0, 0, true);
+      } else {
+        linear("dfl", D.gate, 16, dfl_gu_, 2 * F, 0, 0, true);
+        linear("dfl", D.up, 16, dfl_gu_, 2 * F, F, 0, true);
+      }
       {
         int FF = F, MM = 16, TT = B, a32 = 1, fused = 0, gelu = 0;
         set_args(k_swiglu_, 0, dfl_gu_, FF, MM, TT, aq_, asc_, absum_, a32, fused, gelu);
@@ -481,50 +881,101 @@
       dfl_conv(dfl_t_, D.mbase, 1, dfl_h_, B);
       dfl_add(dfl_x_, dfl_h_, B);
     }
-    // the drafts' rows 1 .. B-1: final norm, the target's head, the selector's projection
-    const int nd = B - 1;
+    // the drafts' rows 1 .. nd: final norm, the target's (or reduced draft) head, the selector's projection
+    const int nd = std::min(B - 1, kMaxDrafts);
+    const int n_run = std::min(nd, max_drafts);
+    const bool use_dh = dfl_head_on();
+    const int DV = use_dh ? draft_head_.N : V;
+    const int rk = dfl_rank_, K = std::min(dfl_topk_, DV);
     cur_T_ = nd;
     dfl_norm(dfl_x_, 1, dfl_norm_, nd, nullptr);
-    linear("dfl_head", lm_head_, 16, logits_, V, 0, 0, true);
+    linear("dfl_head", use_dh ? draft_head_ : lm_head_, 16, logits_, DV, 0, 0, true);
     linear("dfl", dfl_hproj_, 16, dfl_hp_, dfl_rank_, 0, 0, true);
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_FALSE, 0, (size_t)nd * V * 4, dfl_lg_.data(), 0, nullptr, nullptr));
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, dfl_hp_, CL_TRUE, 0, (size_t)nd * dfl_rank_ * 4, dfl_hph_.data(), 0, nullptr, nullptr));
-    cur_T_ = saved;
-    // candidate selector: per position the top-k logits; score = logit + <pred[prev] * h, succ[cand]>, greedy path
-    std::vector<int> out;
-    int prev = tok;
-    const int rk = dfl_rank_, K = std::min(dfl_topk_, V);
-    std::vector<int> idx(V);
-    // (the top-K in one pass instead of nth_element over the whole vocabulary per position, ~2 ms each on the host:
-    //  code answers 35B 48.4 -> 52.7, 27B 16.9 -> 18.3 tok/s with the same drafts)
     // drafts are kept while the drafter's own probability of the chosen path stays >= ARC_DFL_P (each draft verified
     // costs more rows in the main model's pass: an unlikely tail is cheaper not to check)
     static const double min_p = getenv("ARC_DFL_P") ? atof(getenv("ARC_DFL_P")) : 0.3;  // (code 11.4 -> 11.6 tok/s, prose up)
+    static const bool dfl_cpu = getenv("ARC_DFL_CPU") && atoi(getenv("ARC_DFL_CPU")) != 0;
+    std::vector<int> out;
+    if (!dfl_cpu && dfl_pred_g_ && dfl_succ_g_ && K > 0 && K <= 64 && rk <= 1024) {
+      if (!k_dfl_topk_) k_dfl_topk_ = kernel("ops", "", "dfl_topk");
+      if (!k_dfl_select_) k_dfl_select_ = kernel("ops", "", "dfl_select");
+      {
+        int dv = DV, kk = K;
+        set_args(k_dfl_topk_, 0, logits_, dv, kk, dfl_cidx_, dfl_cval_, dfl_rmx_, dfl_rz_);
+        size_t g = (size_t)n_run * 256, l = 256;
+        run("dfl_topk", k_dfl_topk_, 1, &g, &l);
+      }
+      const cl_mem id_map = use_dh && dfl_ids_map_g_ ? dfl_ids_map_g_ : dfl_prev_;
+      const int use_map = use_dh && dfl_ids_map_g_ ? 1 : 0;
+      for (int t = 0; t < n_run; ++t) {
+        int rr = t, kk = K, Rk = rk, p0 = tok, um = use_map;
+        set_args(k_dfl_select_, 0, dfl_cidx_, dfl_cval_, dfl_rmx_, dfl_rz_, rr, kk, dfl_pred_g_, dfl_succ_g_,
+                 dfl_hp_, Rk, p0, dfl_prev_, id_map, um, dfl_res_);
+        size_t g = 64, l = 64;
+        run("dfl_select", k_dfl_select_, 1, &g, &l);
+      }
+      int res_raw[32];
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dfl_res_, CL_TRUE, 0, sizeof(res_raw), res_raw, 0, nullptr, nullptr));
+      cur_T_ = saved;
+      const float* res_p = (const float*)(res_raw + 16);
+      double path_p = 1.0;
+      for (int t = 0; t < n_run; ++t) {
+        if (min_p > 0) {
+          path_p *= (double)res_p[t];
+          if (t > 0 && path_p < min_p) break;  // (the first draft always goes)
+        }
+        out.push_back(res_raw[t]);
+      }
+      ++dfl_steps_;
+      collect_profile();
+      return out;
+    }
+    CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_FALSE, 0, (size_t)nd * DV * 4, dfl_lg_.data(),
+                                 0, nullptr, nullptr));
+    CL_CHECK(clEnqueueReadBuffer(cl_.queue, dfl_hp_, CL_TRUE, 0, (size_t)nd * dfl_rank_ * 4, dfl_hph_.data(), 0, nullptr, nullptr));
+    cur_T_ = saved;
+    // candidate selector (CPU fallback): per position top-k logits; score = logit + <pred[prev] * h, succ[cand]>
+    int prev = tok;
+    std::vector<int> idx(DV);
+    const size_t prb = dfl_pred_t_ ? dfl_pred_t_->nbytes / (size_t)dfl_pred_t_->dims[1] : 0;
+    const size_t srb = dfl_succ_t_ ? dfl_succ_t_->nbytes / (size_t)dfl_succ_t_->dims[1] : 0;
     double path_p = 1.0;
-    for (int t = 0; t < std::min(nd, max_drafts); ++t) {
-      const float* l = &dfl_lg_[(size_t)t * V];
-      logit_scan::top_k(l, V, K, idx.data());
+    for (int t = 0; t < n_run; ++t) {
+      const float* l = &dfl_lg_[(size_t)t * DV];
+      logit_scan::top_k(l, DV, K, idx.data());
       const float* h = &dfl_hph_[(size_t)t * rk];
-      float ph[1024];
-      for (int r = 0; r < rk; ++r) ph[r] = bf16_to_f32(dfl_pred_[(size_t)prev * rk + r]) * h[r];
+      float ph[1024], pr[1024], sr[1024];
+      if (dfl_pred_t_) {
+        dequant_row(dfl_pred_t_->type, dfl_pred_t_->data + (size_t)prev * prb, rk, pr);
+        for (int r = 0; r < rk; ++r) ph[r] = pr[r] * h[r];
+      } else {
+        for (int r = 0; r < rk; ++r) ph[r] = bf16_to_f32(dfl_pred_[(size_t)prev * rk + r]) * h[r];
+      }
       double best = -1e300;
       int bt = idx[0];
       for (int k = 0; k < K; ++k) {
         const int c = idx[k];
+        const int tok_c = use_dh ? draft_ids_[c] : c;
         double sc = l[c];
-        const uint16_t* sv = dfl_succ_ + (size_t)c * rk;
-        for (int r = 0; r < rk; ++r) sc += ph[r] * bf16_to_f32(sv[r]);
+        if (dfl_succ_t_) {
+          dequant_row(dfl_succ_t_->type, dfl_succ_t_->data + (size_t)tok_c * srb, rk, sr);
+          for (int r = 0; r < rk; ++r) sc += (double)ph[r] * sr[r];
+        } else {
+          const uint16_t* sv = dfl_succ_ + (size_t)tok_c * rk;
+          for (int r = 0; r < rk; ++r) sc += ph[r] * bf16_to_f32(sv[r]);
+        }
         if (sc > best) { best = sc; bt = c; }
       }
       if (min_p > 0) {
         float mx = l[idx[0]];
         for (int k = 1; k < K; ++k) mx = std::max(mx, l[idx[k]]);
-        const double z = logit_scan::exp_sum(l, V, mx);
+        const double z = logit_scan::exp_sum(l, DV, mx);
         path_p *= std::exp((double)l[bt] - mx) / z;
         if (t > 0 && path_p < min_p) break;  // (the first draft always goes)
       }
-      out.push_back(bt);
-      prev = bt;
+      const int tok_id = use_dh ? draft_ids_[bt] : bt;
+      out.push_back(tok_id);
+      prev = tok_id;
     }
     ++dfl_steps_;
     collect_profile();
@@ -693,6 +1144,22 @@
     static const int n = getenv("ARC_MTP_VOCAB") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB"))) : -1;
     return n;
   }
+  mutable int dfl_vocab_file_ok_ = -1;  // (-1 unknown, 0 missing, 1 present)
+  // ARC_DFL_VOCAB=N: reduced draft head vocabulary for DFlash2 (default 65536 on discrete GPUs with n_vocab > 65536
+  // when scripts/draft-vocab/vocab-<V>.txt exists, else 0 = full head). Explicit ARC_DFL_VOCAB=N is always honored.
+  // Verification always uses the full lm_head_, so greedy text stays bit-for-bit identical.
+  static int dfl_vocab_var() {
+    static const int n = getenv("ARC_DFL_VOCAB") ? std::max(0, atoi(getenv("ARC_DFL_VOCAB"))) : -1;
+    return n;
+  }
+  int dfl_vocab_env() const {
+    const int v = dfl_vocab_var();
+    if (v >= 0) return v;
+    if (zrt::integrated() || hp.n_vocab <= 65536) return 0;
+    if (dfl_vocab_file_ok_ < 0) dfl_vocab_file_ok_ = draft_vocab_file(hp.n_vocab).empty() ? 0 : 1;
+    return dfl_vocab_file_ok_ ? 65536 : 0;
+  }
+  bool dfl_head_on() const { return dfl_vocab_env() > 0 && draft_head_on(); }
   // (this engine's: EngineOptions::mtp_vocab when a model-list variant set it, else the environment's, else the
   //  GPU kind's, gemm::GpuDefaults::mtp_vocab: 65536 on the B-series since 2026-12-19; 0 the full head)
   int mtp_vocab_env() const {
@@ -720,11 +1187,15 @@
   // (from load_head: the head's raw rows on the host, the type they were uploaded in)
   void load_draft_head(uint32_t type, const uint8_t* data, size_t nbytes, int full_vocab = 0) {
     if (tp_on()) return;  // (a split drafts from each shard's slice of the main head, mtp_draft_split)
-    const int want = mtp_vocab_env();
+    const bool for_dfl = !opt.dflash.empty() && !hp.gemma && !hp.inkling && !hp.ds41;
+    const int want_dfl = for_dfl ? dfl_vocab_env() : 0;
+    const int want_mtp = opt.mtp ? mtp_vocab_env() : 0;
+    const int want = want_dfl > 0 ? want_dfl : want_mtp;
     if (want <= 0) return;  // (the full head drafts)
     const int V = full_vocab > 0 ? full_vocab : lm_head_.N;
-    if (!opt.mtp || hp.gemma || V <= 0 || want <= 0 || draft_head_on()) return;  // (0: the full head drafts)
+    if ((!opt.mtp && !for_dfl) || hp.gemma || V <= 0 || draft_head_on()) return;
     const int N = std::min(V, (want + 63) / 64 * 64);  // (whole groups of 64 rows: the GEMV's row groups)
+    if (want_dfl > 0 && N >= V) return;  // (no reduction: keep using lm_head_ directly)
     std::vector<char> in(V, 0);
     std::vector<int> ids;
     auto take = [&](int id) {
@@ -735,7 +1206,7 @@
       for (int i = 0; i < (int)ty->size() && i < V; ++i)
         if ((*ty)[i] == 3 || (*ty)[i] == 4) take(i);
     const std::vector<int> ranked = draft_vocab_file(V);
-    if (ranked.empty()) {
+    if (ranked.empty() && want_dfl <= 0) {
       // (a warning only when asked for: the GPU kind's default meets models of other vocabularies at every load)
       if (opt.mtp_vocab >= 0 || mtp_vocab_var() >= 0)
         LOG_WRN("ARC_MTP_VOCAB=%d: no scripts/draft-vocab/vocab-%d.txt for this vocabulary: the full head drafts\n", want, V);
@@ -745,7 +1216,8 @@
       return;
     }
     for (int id : ranked) take(id);
-    for (int id = 0; id < V && (int)ids.size() < N; ++id) take(id);  // (past the list: the lowest ids, BPE's first merges)
+    // (past the list: the lowest ids, BPE/SPM first merges)
+    for (int id = 0; id < V && (int)ids.size() < N; ++id) take(id);
     std::sort(ids.begin(), ids.end());  // (so the first of equal logits is the lowest id, as in the full head)
     const size_t rb = nbytes / (size_t)V;
     const HostRows sub = host_rows((size_t)N * rb, [&] {
@@ -759,8 +1231,9 @@
     draft_head_.raw = upload_padded(type, sub.data(), sub.size());
     draft_head_.host = up_host_;
     draft_ids_ = ids;
-    zlog::eprintf("inferzero: drafts from %d of the %d tokens (ARC_MTP_VOCAB; %d listed, %.0f MB of the head), "
-                  "verification from all\n", N, V, (int)ranked.size(), sub.size() / 1e6);
+    zlog::eprintf("inferzero: drafts from %d of the %d tokens (%s; %d listed, %.0f MB of the head), "
+                  "verification from all\n", N, V, want_dfl > 0 ? "ARC_DFL_VOCAB" : "ARC_MTP_VOCAB",
+                  (int)ranked.size(), sub.size() / 1e6);
   }
   bool draft_head_on() const { return draft_head_.N > 0; }
 

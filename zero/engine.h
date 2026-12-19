@@ -81,6 +81,9 @@ struct Hparams {
                        // output gate, 128-dim heads with RoPE over all dims, SwiGLU FFN
   bool ds41 = false;  // DeepSeek-V4.1-Flash (deepseek41): zero/engine_ds41.h
   bool inkling = false;  // Inkling 2 (inkling2 / inkling2_loop): zero/engine_inkling.h
+  bool nanbeige = false;  // Nanbeige4.3 looped dense Transformer (nanbeige): zero/engine_nanbeige.h
+  int n_layer_phys = 0, num_loops = 1;
+  bool skip_loop_final_norm = false;
   bool swa_rings = false;  // sliding-window layers in ring caches (Gemma 4): no recurrent state, a cached
                           // prefix is reused by rewind() while the rings still hold it, per-layer KV geometry (kv_layers)
   int n_layer = 0, n_embd = 0, n_ff = 0, n_head = 0, n_head_kv = 0, head_dim = 0, n_rot = 0, n_vocab = 0;
@@ -2161,7 +2164,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   }
   // the longest row written into aq_ (the shared expert's input, and the MTP head's 2 * n_embd, count too)
   int aq_max_k() const {
-    return std::max({hp.n_embd, 2 * hp.n_embd, std::max(hp.n_ff, mtp_g_ff_), hp.ssm_d_inner, std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp});
+    return std::max({hp.n_embd, 2 * hp.n_embd, std::max(hp.n_ff, mtp_g_ff_), hp.ssm_d_inner,
+                     std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp,
+                     dfl_ ? std::max(dfl_F_, dfl_nh_ * 128) : 0});
   }
   void matmul(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32,
               const std::source_location plan_loc = std::source_location::current()) {
@@ -2425,6 +2430,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (&L == &layers_.front()) ink_forward(T, Mp);
       return;
     }
+    if (hp.nanbeige) return nanbeige_layer(L, T, Mp);
     if (hp.hc) {  // Flash Next: each block reads the mixed streams and adds its output to every stream
       // (ARC_HC_RINV: each combine tagged 2 il + block; a mixer takes the streams' 1 / rms from the combine just before
       //  it, the tag it names: the previous layer's FFN combine, none before the first layer or the PLE layer's block)
@@ -2717,6 +2723,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "engine_flashnext.h"  // (Qwen3.8 Flash Next)
 #include "engine_ds41.h"  // (DeepSeek-V4.1-Flash)
 #include "engine_inkling.h"  // (Inkling 2, docs/inkling2.md)
+#include "engine_nanbeige.h"  // (Nanbeige4.3 looped dense Transformer)
 #include "engine_dspark.h"  // (its DSpark drafter, I2 step 6)
 
 #include "engine_qwen.h"  // (Qwen layers)

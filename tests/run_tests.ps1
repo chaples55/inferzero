@@ -246,6 +246,9 @@ if (Test-Path .\bin\test_logits_scan.exe) { Unit "logits rows in AVX2" .\bin\tes
 if (Test-Path .\bin\test_mtp_generation.exe) {
   Unit "runz's MTP generation loop" .\bin\test_mtp_generation.exe @() "test_mtp_generation: all passed"
 }
+if (Test-Path .\bin\test_nanbeige.exe) {
+  Unit "Nanbeige4.3 SPM tokenizer and chat template" .\bin\test_nanbeige.exe @() "test_nanbeige: all passed"
+}
 Unit "tool call streaming" .\bin\tool_stream_test.exe @("3000") "ALL OK"
 # (it needs a model's vocabulary: the 4B's, 40 steps a call, ~4 min on the laptop; 400, the PR's full run, ~30 min)
 if (-not $Model4B) { Skip "tool constraint memo (same verdicts)" "no -Model4B (its vocabulary)" }

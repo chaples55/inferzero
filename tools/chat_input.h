@@ -2,6 +2,7 @@
 #include "../src/chat.h"
 #include "../src/chat_deepseek.h"
 #include "../src/chat_inkling.h"
+#include "../src/chat_nanbeige.h"
 #include "../src/chat_jinja.h"
 #include "../src/tokenizer.h"
 
@@ -70,7 +71,7 @@ namespace chatinput {
 
   struct ModelTemplate {
     const JinjaChat* gemma = nullptr;
-    bool inkling = false, ds41 = false;
+    bool inkling = false, ds41 = false, nanbeige = false;
     bool qwen38 = false, qwen4 = false;
     bool can_preserve = false, default_preserve = false;
   };
@@ -128,7 +129,8 @@ namespace chatinput {
       const Json level = re.is_number() || (re.is_string() && !re.as_string().empty()) ? re : Json();
       if (model.ds41) p.text = deepseek::render(messages, rendered_tools, co.enable_thinking, level);
       else p.text = inkling::render(messages, rendered_tools, co.enable_thinking ? level : Json("none"));
-    } else if (model.gemma) p.text = model.gemma->render(rmsgs, rendered_tools, true, co.enable_thinking);
+    } else if (model.nanbeige) p.text = nanbeige::render(messages, rendered_tools, co);
+    else if (model.gemma) p.text = model.gemma->render(rmsgs, rendered_tools, true, co.enable_thinking);
     else if (model.qwen4) p.text = chat::render_qwen4(messages, rendered_tools, co);
     else p.text = chat::render(messages, rendered_tools, co, model.qwen38);
     return p;

@@ -23,6 +23,7 @@
 #include "../src/chat_gemma4.h"
 #include "../src/chat_inkling.h"  // (Inkling 2)
 #include "../src/chat_deepseek.h"  // (DeepSeek-V4.1)
+#include "../src/chat_nanbeige.h"  // (Nanbeige4.3)
 #include "../src/chat_jinja.h"
 #include "../src/image.h"
 #include "../src/audio.h"
@@ -308,8 +309,10 @@ class Server {
     // (Qwen4: its own template, src/chat.h render_qwen4; reasoning kept in earlier turns by default, preserve_thinking
     //  false drops it)
     q4_ = e.hp.qwen4;
-    q38_ = !q4_ && g.get_str("tokenizer.chat_template").find("reasoning_effort") != std::string::npos;
-    can_preserve_ = q4_ || (!q38_ && g.get_str("tokenizer.chat_template").find("preserve_thinking") != std::string::npos);
+    nanbeige_ = e.hp.nanbeige;
+    q38_ = !q4_ && !nanbeige_ && g.get_str("tokenizer.chat_template").find("reasoning_effort") != std::string::npos;
+    can_preserve_ = q4_ || nanbeige_ ||
+                    (!q38_ && g.get_str("tokenizer.chat_template").find("preserve_thinking") != std::string::npos);
     defaults_.temperature = (float)g.get_float("general.sampling.temp", 1.0);
     defaults_.top_p = (float)g.get_float("general.sampling.top_p", 0.95);
     defaults_.top_k = (int)g.get_int("general.sampling.top_k", 20);
@@ -398,7 +401,7 @@ class Server {
     // (an OCR model: its own task prompt, tools/server_ocr.h; after the saved files became image parts: the web UI
     //  sends its images as files)
     if (ocr_) body = ocr_request(body);
-    return chatinput::render(body, tok_, {.gemma = jinja_.get(), .inkling = ink_, .ds41 = ds41_,
+    return chatinput::render(body, tok_, {.gemma = jinja_.get(), .inkling = ink_, .ds41 = ds41_, .nanbeige = nanbeige_,
                                           .qwen38 = q38_, .qwen4 = q4_,
                                           .can_preserve = can_preserve_, .default_preserve = default_preserve_});
   }
@@ -566,7 +569,7 @@ class Server {
   Tokenizer& tok_;
   std::string model_id_, webui_;
   bool q38_ = false, gemma_ = false, ink_ = false;  // (ink_: Inkling 2, src/chat_inkling.h)
-  bool ds41_ = false;  // (DeepSeek-V4.1, src/chat_deepseek.h)
+  bool ds41_ = false, nanbeige_ = false;  // (DeepSeek-V4.1, Nanbeige4.3)
   int user_tok_ = -1;  // (Inkling 2, DeepSeek-V4.1: the token that opens a user message)
   bool rings_ = false;  // (ring caches, no recurrent state: a prefix is reused by rewind(), not snapshots)
 
@@ -1197,7 +1200,9 @@ static int server_main(int argc, char** argv) {
       {"--expert-cache-gb", "GiB, e.g. 6"}, {"--expert-cache-pct", "a percentage, e.g. 40"}, {"--expert-ram-gb", "GiB, e.g. 200"}, {"--driver-reserve-gb", "GiB, 0 to 8, e.g. 0.5"},{"--no-stream", ""},
       {"--pack", "a MoE .gguf file (its -00001-of- part when split)"}, {"--alias", "a model id"},
       {"--webui", "a folder with index.html"}, {"--budget", "GiB"}, {"--fit", "auto, speed, context or weights"},{"--attn-f32", ""}, {"--act256", ""}, {"--precise", ""}, {"--fast", ""}, {"--npu", "on, off or force"},
-      {"--mtp", ""}, {"--mtp-model", "an MTP head .gguf"}, {"--dflash", "a DFlash2 drafter folder (with model.safetensors)"}, {"--dspark", "a DSpark drafter .gguf"}, {"--no-dflash", ""},
+      {"--mtp", ""}, {"--mtp-model", "an MTP head .gguf"},
+      {"--dflash", "a DFlash2 drafter (.gguf or folder)"}, {"--dspark", "a DSpark drafter .gguf"},
+      {"--no-dflash", ""},
       {"--draft", "auto, mtp or dflash"}, {"--mmproj", "an mmproj .gguf file"}, {"--no-mmproj", ""},
       {"--image-min-tokens", "a number of tokens"}, {"--image-max-tokens", "a number of tokens"},
       {"--mtp-drafts", "a number, e.g. 3"}, {"--mtp-min-p", "a probability, e.g. 0.5"}, {"--copy-draft", ""}, {"--think-budget", "a number of tokens"}, {"--preserve-thinking", ""},
@@ -1468,7 +1473,10 @@ static int server_main(int argc, char** argv) {
     if (!model.empty() && model != "none") check("-m", model, false, ".gguf");
     if (model == "none" && !swap) throw std::runtime_error("-m none: a chat model loads later on request, which --no-swap turns off");
     if (!so.mmproj.empty() && so.mmproj != "-") check("--mmproj", so.mmproj, false, ".gguf");
-    if (!so.eo.dflash.empty()) check("--dflash", so.eo.dflash, true, "model.safetensors");
+    if (!so.eo.dflash.empty()) {
+      const bool gguf = lower_ascii(fs::path(so.eo.dflash).extension().string()) == ".gguf";
+      check("--dflash", so.eo.dflash, !gguf, gguf ? ".gguf" : "model.safetensors");
+    }
     if (!so.eo.dspark.empty()) check("--dspark", so.eo.dspark, false, ".gguf");
     if (!so.webui.empty()) check("--webui", so.webui, true, "index.html");
     if (!word(whisper_opt)) check("--whisper", whisper_opt, true, "model.bin");
@@ -1560,8 +1568,8 @@ static int server_main(int argc, char** argv) {
             "                        by step (a prompt piece, a generated token), and requests generating at the same\n"
             "                        time run their next tokens and drafts in one pass (Qwen, Gemma 4; Flash Next\n"
             "                        without a drafter; ARC_NO_BATCH=1: turns only)\n"
-            "  --dflash DIR          speculative decoding with a DFlash2 block drafter (z-lab Qwen3.8 27B, incoai\n"
-            "                        Qwen3.6 35B-A3B; 7 drafts per step); default with --mtp: a *DFlash2* drafter\n"
+            "  --dflash PATH         speculative decoding with a DFlash2 block drafter (.gguf or folder with\n"
+            "                        model.safetensors; 7 drafts per step); default with --mtp: a *DFlash2* drafter\n"
             "                        for the model in the Hugging Face cache or the extra model folders, if any\n"
             "                        (incoai Qwen3.8 Flash Next: with --dflash DIR only; no faster on an SSD-bound laptop)\n"
             "  --no-dflash           no DFlash2 drafter (--mtp: the model's MTP block only)\n"

@@ -61,6 +61,20 @@
       if (!tabs_) tabs_ = buf(tabs.size() * 4, tabs.data());  // (once: a second build_kernels, H8 off, reuses it)
       return;
     }
+    if (hp.nanbeige) {  // (Nanbeige: int8 or float attention via layer_qwen3_attn; no DeltaNet kernels)
+      k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
+      auto att = [&](int tpw) {
+        return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hp.n_head / hp.n_head_kv) + " -DHS=" +
+               std::to_string(attn_hs()) + " -DTPW=" + std::to_string(tpw) + sb_opt(hp.head_dim) +
+               " -DHD=" + std::to_string(hp.head_dim);
+      };
+      k_attn_q8_ = attn_q8_kernel(att);
+      attn_q8_defs_ = att(attn_tpw());
+      k_attn_comb_ = kernel("ops", "", "attn_combine");
+      auto tabs = build_iq_tables();
+      if (!tabs_) tabs_ = buf(tabs.size() * 4, tabs.data());
+      return;
+    }
     k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
     if (getenv("ARC_CT")) conv_ct_ = std::max(1, atoi(getenv("ARC_CT")));
     {
@@ -1096,8 +1110,8 @@
     //  visits in segments, engine_inkling.h), not Gemma or DeepSeek yet)
     const int lb = std::max(0, opt.pp_begin), le = opt.pp_end < 0 ? hp.n_layer : std::min(opt.pp_end, hp.n_layer);
     if ((lb > 0 || le < hp.n_layer) && (hp.gemma || hp.ds41 || (hp.moe && !hp.moe_std && !hp.inkling) || lb >= le))
-      throw std::runtime_error("--split layer: Qwen's dense, standard MoE, Flash Next / Qwen4 and Inkling 2 models "
-                               "only for now (not Gemma or DeepSeek) and a non-empty range of layers");
+      throw std::runtime_error("--split layer: Qwen's dense, standard MoE, Flash Next / Qwen4, Inkling 2 and Nanbeige "
+                               "models only for now (not Gemma or DeepSeek) and a non-empty range of layers");
     // (Gemma 4 drafts with its own drafter (--mtp-model), never DFlash2: --dflash returned unread before 2026-11-27,
     //  since load_weights_gemma4 returns before load_dflash. Refused, as DeepSeek-V4.1 and Inkling 2 refuse it. The
     //  server's automatic search skips Gemma, so only a drafter given by hand reaches here)
@@ -1109,6 +1123,9 @@
     if (hp.gemma) return load_weights_gemma4();
     if (hp.ds41) return load_weights_ds41();
     if (hp.inkling) return load_weights_inkling();
+    if (hp.nanbeige) {
+      load_weights_nanbeige();
+    } else {
     layers_.resize(le - lb);
     for (int il = lb; il < le; ++il) {
       Layer& L = layers_[il - lb];
@@ -1182,11 +1199,12 @@
       if (!hp.moe) expect(L.down, hp.n_embd, hp.n_ff, p + "ffn_down.weight");
       clFinish(cl_.queue);
     }
+    }
     // MTP (nextn) block: eh_proj + one gated-attention layer + FFN, sharing the output head
     const std::string mp = "blk." + std::to_string(hp.n_layer) + ".";
     const size_t g_mtp = gpu_bytes;
     struct MtpBytes { Engine& e; size_t g0; ~MtpBytes() { e.mem_mtp_ += e.gpu_bytes - g0; } } mtp_bytes{*this, g_mtp};
-    bool mtp_here = opt.mtp && opt.mtp_block && pp_last() && f_.find(mp + "nextn.eh_proj.weight");
+    bool mtp_here = !hp.nanbeige && opt.mtp && opt.mtp_block && pp_last() && f_.find(mp + "nextn.eh_proj.weight");
     if (mtp_here && opt.tp_size > 1) mtp_here = mtp_split_place(mp);  // (a split: GPU 0 only, if it fits)
     if (mtp_here) {
       MtpDims mtp_dims(*this);
