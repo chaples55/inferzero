@@ -453,7 +453,9 @@ static std::vector<ModelInfo> scan_models() {
       {"Inkling-2-Mini-UD-IQ4_XS.gguf", {"inkling-2-mini-ud-iq4_xs", "inkling"}},
       {"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", {"qwen4-35b-a3b", "qwen4"}},
       // (Unsloth's Muse Glimmer 1.5, the file the launchers download: its DFlash2 drafter and projector beside it)
-      {"Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", {"muse-glimmer-1.5-30b", "glimmer"}}};
+      {"Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", {"muse-glimmer-1.5-30b", "glimmer"}},
+      {"Nanbeige4.3-3B-Q6_K.gguf", {"nanbeige4.3-3b", "nb3b"}},
+      {"Nanbeige4.3-3B-Q4_K_M.gguf", {"nanbeige4.3-3b-q4", "nb3b-q4"}}};
   std::vector<ModelInfo> out;
   for (size_t i = 0; i < cands.size(); ++i) {
     const Cand& c = cands[i];
@@ -542,6 +544,7 @@ static std::vector<ModelInfo> scan_models() {
     //  weight type on a tiny model), owners' cards not yet: QUEUE.md's Glimmer row, step 6)
     m.supported = m.supported || m.arch == "muse-glimmer";
     if (m.arch == "muse-glimmer") m.note = glimmer_note();
+    m.supported = m.supported || m.arch == "nanbeige";  // (Nanbeige4.3 looped dense Transformer)
     (void)gsq;
     m.vision = mmproj;  // (Gemma 4 12B: gemma4uv; E2B / E4B: gemma4v)
     m.audio = audio;
