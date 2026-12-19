@@ -2528,8 +2528,9 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
 #ifndef TB
 #define TB 2
 #endif
-#if QT == Q6_K && !defined(MT_NO_PF)
-// 1-superblock software pipelining helpers for Q6_K gemv_mt_v (strictly bit-identical to vblock / vblock_q6k_sg).
+#if QT == Q6_K && GROWS == 1 && !defined(MT_NO_PF)
+// 1-superblock software pipelining helpers for Q6_K gemv_mt_v (GROWS == 1 only: avoids register spills at GROWS >= 2).
+// Strictly bit-identical to vblock / vblock_q6k_sg.
 #ifdef Q6K_SG_VBLOCK
 typedef struct { uint4 lq; uint2 hq; uint sd; } q6k_mt_raw_t;
 inline q6k_mt_raw_t q6k_mt_ld(__global const uchar* p, int ib) {
@@ -2622,7 +2623,7 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
   for (int r = 0; r < GROWS; ++r)
 #pragma unroll
     for (int t = 0; t < TB; ++t) acc[r][t] = 0.0f;
-#if QT == Q6_K && !defined(MT_NO_PF)
+#if QT == Q6_K && GROWS == 1 && !defined(MT_NO_PF)
   q6k_mt_raw_t q6_cur[GROWS];
   if (nsb > 0) {
     const int s_init = hs < nsb ? hs : 0;
@@ -2644,7 +2645,7 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
     int s0r[GROWS], s1r[GROWS];
 #pragma unroll
     for (int r = 0; r < GROWS; ++r) {
-#if QT == Q6_K && !defined(MT_NO_PF)
+#if QT == Q6_K && GROWS == 1 && !defined(MT_NO_PF)
       q6k_mt_dec(q6_cur[r], lane, w[r], &dr[r], &s0r[r], &s1r[r]);
 #elif QT == Q6_K && defined(Q6K_SG_VBLOCK)
       vblock_q6k_sg(rp[r] + (size_t)s * BBP, lane, w[r], &dr[r], &s0r[r], &s1r[r]);
@@ -2654,7 +2655,7 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
       vblock(rp[r] + (size_t)s * BBP, ib, kt, w[r], &dr[r], &dmin, &s0r[r], &s1r[r], &mn0, &mn1);
 #endif
     }
-#if QT == Q6_K && !defined(MT_NO_PF)
+#if QT == Q6_K && GROWS == 1 && !defined(MT_NO_PF)
     // Overlap next superblock's (sp + 2) DRAM loads with the t = 0..TB-1 DP4a compute loop.
     q6k_mt_raw_t q6_nx[GROWS];
     const bool has_nx = sp + 2 < nsb;
@@ -2723,7 +2724,7 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
       for (int r = 0; r < GROWS; ++r) acc[r][t] += st * dr[r] * (float)(IMUL16(s0r[r]) * lo[r] + IMUL16(s1r[r]) * hi[r]);
 #endif
     }
-#if QT == Q6_K && !defined(MT_NO_PF)
+#if QT == Q6_K && GROWS == 1 && !defined(MT_NO_PF)
     if (has_nx) {
 #pragma unroll
       for (int r = 0; r < GROWS; ++r) q6_cur[r] = q6_nx[r];

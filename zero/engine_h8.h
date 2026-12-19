@@ -510,8 +510,9 @@
       const int nbk = K / hb;
       int rpt = 1;
       if (pack_a) {
+        // Keep lws = 16 * nbk * rpt <= 512 (DG2 max work-group size).
         for (int cand : {8, 4, 2}) {
-          if (Mp % cand == 0 && nbk * cand <= 64) { rpt = cand; break; }
+          if (Mp % cand == 0 && nbk * cand <= 32) { rpt = cand; break; }
         }
       }
       const std::string coal_defs = rpt > 1
