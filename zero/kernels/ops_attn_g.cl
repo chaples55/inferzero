@@ -32,6 +32,11 @@ __kernel void rope_table(__global float2* rt, int hd, int pos0, float theta_base
 // qkv rows: [q nh*HD | k nkv*HD | v nkv*HD]. With rt (rope_table of these rows) the angles come from the table.
 // grid (16*(nh+nkv), M), local (16, 1).
 #define VPL (HD / 16)
+#ifdef KV_COAL
+#if HD != 128 || SB != 1
+#error "KV_COAL requires HD == 128 and SB == 1"
+#endif
+#endif
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, int has_v, __global const float* qn,
                           __global const float* kn, int M_valid, int pos0, float eps, float theta_base,
@@ -39,8 +44,25 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
                           __global float* qsc, __global uint* kq, __global float* ksc, __global uchar* vq,
                           __global float* vsc, int cap, __global const float2* rt, int f16kv, __global float* qf,
                           __global KC_T* kc, __global VC_T* vc) {
+#ifdef KV_COAL
+  // 16 sub-groups (one per token of an aligned 16-key block) transpose K ([32 words][16 keys] uint) and V
+  // ([128 dims][16 keys] byte) through padded SLM (stride 33, bank-conflict-free) so 256 threads write contiguous
+  // 32-bit global stores instead of strided RMW cache-line scatters. Exact bit-identical output.
+  __local uint sk_c[16 * 33];
+  __local uint sv_c[16 * 33];
+  __local float sks_c[16];
+  __local float svs_c[16];
+#endif
   const int m = get_global_id(1), hs = get_global_id(0) / SG, lane = get_sub_group_local_id();
+#ifdef KV_COAL
+  const int tm = get_local_id(1);
+  const int m0 = get_group_id(1) * get_local_size(1);
+  const bool coal_kv = hs >= nh && !(f16kv & 2) && get_local_size(1) == 16 &&
+                       ((pos0 + m0) & 15) == 0 && (m0 + 16 <= M_valid) && (cap & 15) == 0;
+  if (!coal_kv && m >= M_valid) return;
+#else
   if (m >= M_valid) return;
+#endif
   const bool isq = hs < nh;
   const int kvh = hs - nh, pos = pos0 + m;
   __global const float* row = qkv + (size_t)m * ldq;
@@ -213,8 +235,14 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
   }
   if (isq) {
     __global uint* dst = (__global uint*)(qi + ((size_t)m * nh + hs) * HD) + (VPL / 4) * lane;
+#if VPL == 8
+    vstore2((uint2)(pk[0], pk[1]), 0, dst);
+#elif VPL == 16
+    vstore4((uint4)(pk[0], pk[1], pk[2], pk[3]), 0, dst);
+#else
 #pragma unroll
     for (int c = 0; c < VPL / 4; ++c) dst[c] = pk[c];
+#endif
     if (lane % (16 / SB) == 0) qsc[((size_t)m * nh + hs) * SB + lane / (16 / SB)] = amax / 127.0f;
     return;
   }
@@ -222,9 +250,17 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
   const size_t blk = (size_t)kvh * (cap / 16) + slot / 16;
   // (f16kv bit 1: this layer keeps no int8 K / V copy, only the drafter's layers do)
   const bool i8 = !(f16kv & 2);
+#ifndef KV_COAL
 #pragma unroll
   for (int c = 0; c < VPL / 4; ++c)
     if (i8) kq[(blk * (HD / 4) + (VPL / 4) * lane + c) * 16 + kk] = pk[c];
+#else
+  if (!coal_kv && i8) {
+#pragma unroll
+    for (int c = 0; c < VPL / 4; ++c)
+      kq[(blk * (HD / 4) + (VPL / 4) * lane + c) * 16 + kk] = pk[c];
+  }
+#endif
   // V: the V projection, or the raw K projection, RMS-normalized without weight
   // (the raw K projection is read again from qkv, an input only: a register copy of it spilled at HD 512)
   float raw[VPL];
@@ -232,19 +268,69 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
     __global const float* vs = row + (size_t)(nh + nkv + kvh) * HD;
     ss = 0.0f;
     LOADF(raw, vs + VPL * lane, VPL)
+    if (has_v != 2) {  // (has_v == 2 skips the V RMS norm entirely: avoid dead reduction and rsqrt)
 #pragma unroll
-    for (int i = 0; i < VPL; ++i) ss += raw[i] * raw[i];
-    ss = sub_group_reduce_add(ss);
+      for (int i = 0; i < VPL; ++i) ss += raw[i] * raw[i];
+      ss = sub_group_reduce_add(ss);
+    }
   } else {
     LOADF(raw, src + VPL * lane, VPL)
   }
-  r = has_v == 2 ? 1.0f : rsqrt(ss / HD + eps);
+  if (has_v != 2) {
+    r = rsqrt(ss / HD + eps);
+#pragma unroll
+    for (int i = 0; i < VPL; ++i) raw[i] *= r;
+  }
   float vmax = 0.0f;
 #pragma unroll
-  for (int i = 0; i < VPL; ++i) { raw[i] *= r; vmax = fmax(vmax, fabs(raw[i])); }
+  for (int i = 0; i < VPL; ++i) vmax = fmax(vmax, fabs(raw[i]));
 #pragma unroll
   for (int o = 1; o < 16 / SB; o <<= 1) vmax = fmax(vmax, intel_sub_group_shuffle_xor(vmax, o));
   inv = vmax > 0.0f ? 127.0f / vmax : 0.0f;
+#ifdef KV_COAL
+  if (coal_kv) {
+    sk_c[tm * 33 + 2 * lane + 0] = pk[0];
+    sk_c[tm * 33 + 2 * lane + 1] = pk[1];
+    uint vp0 = 0, vp1 = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      vp0 |= (uint)(convert_int_rte(raw[i] * inv) & 0xFF) << (8 * i);
+      vp1 |= (uint)(convert_int_rte(raw[4 + i] * inv) & 0xFF) << (8 * i);
+    }
+    sv_c[tm * 33 + 2 * lane + 0] = vp0;
+    sv_c[tm * 33 + 2 * lane + 1] = vp1;
+    if (lane == 0) {
+      sks_c[tm] = amax / 127.0f;
+      svs_c[tm] = vmax / 127.0f;
+    }
+    if (f16kv & 1) {
+      __global VC_T* vd = vc + ((size_t)kvh * cap + pos % cap) * HD + VPL * lane;
+#pragma unroll
+      for (int i = 0; i < VPL; ++i) VST1(raw[i], vd + i);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int lid = tm * SG + lane;
+    const size_t blk0 = (size_t)kvh * (cap / 16) + ((pos0 + m0) % cap) / 16;
+    __global uint* kq_b = kq + blk0 * 512;
+    __global uint* vq_b = (__global uint*)(vq + blk0 * 2048);
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const int u = lid + p * 256;
+      kq_b[u] = sk_c[(u & 15) * 33 + (u >> 4)];
+      const int d = u >> 2, kq4 = u & 3, w = d >> 2, sh = (d & 3) * 8;
+      const uint b0 = (sv_c[(4 * kq4 + 0) * 33 + w] >> sh) & 0xFFu;
+      const uint b1 = (sv_c[(4 * kq4 + 1) * 33 + w] >> sh) & 0xFFu;
+      const uint b2 = (sv_c[(4 * kq4 + 2) * 33 + w] >> sh) & 0xFFu;
+      const uint b3 = (sv_c[(4 * kq4 + 3) * 33 + w] >> sh) & 0xFFu;
+      vq_b[u] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    if (tm == 0) {
+      ksc[blk0 * 16 + lane] = sks_c[lane];
+      vsc[blk0 * 16 + lane] = svs_c[lane];
+    }
+    return;
+  }
+#endif
 #pragma unroll
   for (int i = 0; i < VPL; ++i)
     if (i8) vq[(blk * HD + VPL * lane + i) * 16 + kk] = (uchar)convert_int_rte(raw[i] * inv);

@@ -22,8 +22,15 @@ __kernel void dfl_conv_quant(__global const float* x, __global const float* dyn,
                           xv.s8, xv.s9, xv.sa, xv.sb, xv.sc, xv.sd, xv.se, xv.sf};
     const float ba[16] = {bv.s0, bv.s1, bv.s2, bv.s3, bv.s4, bv.s5, bv.s6, bv.s7,
                           bv.s8, bv.s9, bv.sa, bv.sb, bv.sc, bv.sd, bv.se, bv.sf};
+    if (G == 16) {
+      // 16 consecutive elements per lane share one dynamic weight group when G == 16.
+      const float dw = dyn[doff + (base >> 4)];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) v[i] += (ba[i] + dyn[doff + (base + i) / G]) * xa[i];
+      for (int i = 0; i < 16; ++i) v[i] += (ba[i] + dw) * xa[i];
+    } else {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] += (ba[i] + dyn[doff + (base + i) / G]) * xa[i];
+    }
   }
   quant_store16(v, s, m, M, E, aq, asc, absum, act32);
 }
@@ -46,8 +53,8 @@ __kernel void dfl_conv_add_norm_quant(__global float* x, __global const float* t
                                       int ldd, int half_, __global const float* base_w, int E, int G, int K,
                                       __global const float* nw, int M, float eps,
                                       __global char* aq, __global float* asc, __global ushort* absum,
-                                      __global float* hout, int act32) {
-  const int m = get_group_id(1), sg = get_sub_group_id(), nsg = get_num_sub_groups();
+                                      __global float* hout, int act32, int r0, int write_h) {
+  const int out_m = get_group_id(1), m = out_m + r0, sg = get_sub_group_id(), nsg = get_num_sub_groups();
   const int lane = get_sub_group_local_id(), N = E / G, n_sb = E / 256;
   __global float* xr = x + (size_t)m * E;
   float ss = 0.0f;
@@ -59,10 +66,18 @@ __kernel void dfl_conv_add_norm_quant(__global float* x, __global const float* t
         const float4 tv = vload4(0, t + (size_t)(m - k) * E + base + c4);
         const float4 bv = vload4(0, base_w + (size_t)k * E + base + c4);
         const size_t doff = (size_t)m * ldd + (size_t)(half_ * K + k) * N;
-        a0 += (bv.x + dyn[doff + (base + c4 + 0) / G]) * tv.x;
-        a1 += (bv.y + dyn[doff + (base + c4 + 1) / G]) * tv.y;
-        a2 += (bv.z + dyn[doff + (base + c4 + 2) / G]) * tv.z;
-        a3 += (bv.w + dyn[doff + (base + c4 + 3) / G]) * tv.w;
+        if (G == 16) {
+          const float dw = dyn[doff + (base >> 4)];
+          a0 += (bv.x + dw) * tv.x;
+          a1 += (bv.y + dw) * tv.y;
+          a2 += (bv.z + dw) * tv.z;
+          a3 += (bv.w + dw) * tv.w;
+        } else {
+          a0 += (bv.x + dyn[doff + (base + c4 + 0) / G]) * tv.x;
+          a1 += (bv.y + dyn[doff + (base + c4 + 1) / G]) * tv.y;
+          a2 += (bv.z + dyn[doff + (base + c4 + 2) / G]) * tv.z;
+          a3 += (bv.w + dyn[doff + (base + c4 + 3) / G]) * tv.w;
+        }
       }
       const float4 xo = vload4(0, xr + base + c4);
       a0 = xo.x + a0;
@@ -87,9 +102,10 @@ __kernel void dfl_conv_add_norm_quant(__global float* x, __global const float* t
       v[c4 + 1] = xb.y * r * wa.y;
       v[c4 + 2] = xb.z * r * wa.z;
       v[c4 + 3] = xb.w * r * wa.w;
-      vstore4((float4)(v[c4 + 0], v[c4 + 1], v[c4 + 2], v[c4 + 3]), 0, hout + (size_t)m * E + base + c4);
+      if (write_h)
+        vstore4((float4)(v[c4 + 0], v[c4 + 1], v[c4 + 2], v[c4 + 3]), 0, hout + (size_t)out_m * E + base + c4);
     }
-    quant_store16(v, s, m, M, E, aq, asc, absum, act32);
+    quant_store16(v, s, out_m, M, E, aq, asc, absum, act32);
   }
 }
 // RMS norm (w) + RoPE over all QD dims of each head, in place: rows [rows][ld], heads at h * QD. grid (16 * nh, rows).
@@ -138,11 +154,39 @@ __kernel void dfl_kv_store(__global const float* k, __global const float* v, int
 // (ns > 1 writes partials to `part` and the last split reduces into `out`; ns == 1 writes directly to `out`).
 // grid: (256 * ceil(rows * (NH / NKV) / 16), NKV, ns), local: (256, 1, 1).
 #define DFL_TK 16
+#ifdef DFL_FUSE_QUANT
+// Quantize one 32-element pair (blocks 2*p and 2*p+1 of head h, row i) matching quant_store16(act32=1).
+// In dfl_attn layout, lane l holds dims 16*j + l, so each j is one 16-element absum block and (2*p, 2*p+1) is one
+// 32-element scale block inside superblock s = h >> 1. Scalar args avoid dynamic indexing / private spills.
+inline void dfl_quant_pair(float v0, float v1, int p, int i, int h, int M, int QW,
+                           __global char* aq, __global float* asc, __global ushort* absum) {
+  const int lane = get_sub_group_local_id();
+  const int s = h >> 1, ho = (h & 1) * 8;
+  const float amax = fmax(sub_group_reduce_max(fabs(v0)), sub_group_reduce_max(fabs(v1)));
+  const float qinv = amax > 0.0f ? 127.0f / amax : 0.0f;
+  const int q0 = convert_int_rte(v0 * qinv);
+  const int q1 = convert_int_rte(v1 * qinv);
+  __global char* aqr = aq + (size_t)i * QW + (size_t)h * QD + lane;
+  aqr[16 * (2 * p)] = (char)q0;
+  aqr[16 * (2 * p + 1)] = (char)q1;
+  const int sum0 = sub_group_reduce_add(q0);
+  const int sum1 = sub_group_reduce_add(q1);
+  if (lane == 0) {
+    absum[((size_t)s * 16 + ho + 2 * p) * M + i] = (ushort)(short)sum0;
+    absum[((size_t)s * 16 + ho + 2 * p + 1) * M + i] = (ushort)(short)sum1;
+    asc[((size_t)s * 8 + (ho >> 1) + p) * M + i] = amax / 127.0f;
+  }
+}
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void dfl_attn(__global const float* q, int ldq, __global const float* kb, __global const float* vb, int ldkv,
                        __global const half* rk, __global const half* rv, int R, int start, int rows, int win, int NH,
                        int NKV, __global float* out, int causal, __global float* part, __global volatile int* fcnt,
-                       int ns, int split_k) {
+                       int ns, int split_k
+#ifdef DFL_FUSE_QUANT
+                       , int M_pad, __global char* aq, __global float* asc, __global ushort* absum
+#endif
+                       ) {
   __local half lk[DFL_TK][QD];
   __local half lv[DFL_TK][QD];
   const int lid = get_local_id(0);
@@ -203,14 +247,17 @@ __kernel void dfl_attn(__global const float* q, int ldq, __global const float* k
 #pragma unroll
         for (int j = 0; j < QJ; ++j) s += qv[j] * convert_float(lk[k][lane + 16 * j]);
         s = sub_group_reduce_add(s);
+        float p;
         if (s > mx) {
           const float alpha = exp(mx - s);
           l *= alpha;
 #pragma unroll
           for (int j = 0; j < QJ; ++j) o[j] *= alpha;
           mx = s;
+          p = 1.0f;  // (exp(s - s) == 1.0f: avoid redundant exp SFU op on new max)
+        } else {
+          p = exp(s - mx);
         }
-        const float p = exp(s - mx);
         l += p;
 #pragma unroll
         for (int j = 0; j < QJ; ++j) o[j] += p * convert_float(lv[k][lane + 16 * j]);
@@ -219,52 +266,73 @@ __kernel void dfl_attn(__global const float* q, int ldq, __global const float* k
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (!active) return;
+  float inv;
   if (ns == 1) {
-    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-    __global float* dst = out + (size_t)q_out_idx * QD;
+    inv = l > 0.0f ? 1.0f / l : 0.0f;
+  } else {
+    __global float* dst = part + ((size_t)q_out_idx * ns + sp) * (QD + 2);
 #pragma unroll
-    for (int j = 0; j < QJ; ++j) dst[lane + 16 * j] = o[j] * inv;
-    return;
-  }
-  __global float* dst = part + ((size_t)q_out_idx * ns + sp) * (QD + 2);
+    for (int j = 0; j < QJ; ++j) dst[lane + 16 * j] = o[j];
+    if (lane == 0) {
+      dst[QD] = mx;
+      dst[QD + 1] = l;
+    }
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
+    sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
+    __global volatile int* cnt = fcnt + q_out_idx;
+    int last = 0;
+    if (lane == 0) last = atomic_inc(cnt) == ns - 1;
+    if (!sub_group_broadcast(last, 0)) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
+    __global volatile const float* pv = (__global volatile const float*)part;
+    const size_t base = (size_t)q_out_idx * ns * (QD + 2);
+    float gmx = -INFINITY;
+    for (int s = 0; s < ns; ++s) {
+      const float ls = pv[base + (size_t)s * (QD + 2) + QD + 1];
+      if (ls > 0.0f) gmx = fmax(gmx, pv[base + (size_t)s * (QD + 2) + QD]);
+    }
+    // Reuse dead o[] instead of allocating a second acc[QJ] array (saves 8 registers per thread).
 #pragma unroll
-  for (int j = 0; j < QJ; ++j) dst[lane + 16 * j] = o[j];
-  if (lane == 0) {
-    dst[QD] = mx;
-    dst[QD + 1] = l;
-  }
-  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
-  sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
-  __global volatile int* cnt = fcnt + q_out_idx;
-  int last = 0;
-  if (lane == 0) last = atomic_inc(cnt) == ns - 1;
-  if (!sub_group_broadcast(last, 0)) return;
-  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
-  __global volatile const float* pv = (__global volatile const float*)part;
-  const size_t base = (size_t)q_out_idx * ns * (QD + 2);
-  float gmx = -INFINITY;
-  for (int s = 0; s < ns; ++s) {
-    const float ls = pv[base + (size_t)s * (QD + 2) + QD + 1];
-    if (ls > 0.0f) gmx = fmax(gmx, pv[base + (size_t)s * (QD + 2) + QD]);
-  }
-  float acc[QJ];
+    for (int j = 0; j < QJ; ++j) o[j] = 0.0f;
+    float z = 0.0f;
+    for (int s = 0; s < ns; ++s) {
+      const size_t sb = base + (size_t)s * (QD + 2);
+      const float ls = pv[sb + QD + 1];
+      if (!(ls > 0.0f)) continue;
+      const float w = exp(pv[sb + QD] - gmx);
+      z += w * ls;
 #pragma unroll
-  for (int j = 0; j < QJ; ++j) acc[j] = 0.0f;
-  float z = 0.0f;
-  for (int s = 0; s < ns; ++s) {
-    const size_t sb = base + (size_t)s * (QD + 2);
-    const float ls = pv[sb + QD + 1];
-    if (!(ls > 0.0f)) continue;
-    const float w = exp(pv[sb + QD] - gmx);
-    z += w * ls;
-#pragma unroll
-    for (int j = 0; j < QJ; ++j) acc[j] += w * pv[sb + lane + 16 * j];
+      for (int j = 0; j < QJ; ++j) o[j] += w * pv[sb + lane + 16 * j];
+    }
+    inv = z > 0.0f ? 1.0f / z : 0.0f;
+    if (lane == 0) *cnt = 0;
   }
-  const float inv = z > 0.0f ? 1.0f / z : 0.0f;
+#ifdef DFL_FUSE_QUANT
+  const int QW = NH * QD;
+  dfl_quant_pair(o[0] * inv, o[1] * inv, 0, i, h, M_pad, QW, aq, asc, absum);
+  dfl_quant_pair(o[2] * inv, o[3] * inv, 1, i, h, M_pad, QW, aq, asc, absum);
+  dfl_quant_pair(o[4] * inv, o[5] * inv, 2, i, h, M_pad, QW, aq, asc, absum);
+  dfl_quant_pair(o[6] * inv, o[7] * inv, 3, i, h, M_pad, QW, aq, asc, absum);
+  if (i == 0) {
+    const int s = h >> 1, ho = (h & 1) * 8;
+    for (int mm = rows; mm < M_pad; ++mm) {
+      __global char* aqz = aq + (size_t)mm * QW + (size_t)h * QD + lane;
+#pragma unroll
+      for (int j = 0; j < QJ; ++j) aqz[16 * j] = 0;
+      if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < QJ; ++j) absum[((size_t)s * 16 + ho + j) * M_pad + mm] = 0;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) asc[((size_t)s * 8 + (ho >> 1) + p) * M_pad + mm] = 0.0f;
+      }
+    }
+  }
+  (void)out;
+#else
   __global float* dst_o = out + (size_t)q_out_idx * QD;
 #pragma unroll
-  for (int j = 0; j < QJ; ++j) dst_o[lane + 16 * j] = acc[j] * inv;
-  if (lane == 0) *cnt = 0;
+  for (int j = 0; j < QJ; ++j) dst_o[lane + 16 * j] = o[j] * inv;
+#endif
 }
 // DFlash2 candidate top-K + single-pass online softmax (mx, z) per draft row.
 // Scalar register insertion (unrolled for DFL_TL = 8) eliminates the 1024 B/thread private memory spill from
