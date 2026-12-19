@@ -23,6 +23,7 @@
 #include "../src/chat_gemma4.h"
 #include "../src/chat_inkling.h"  // (Inkling 2)
 #include "../src/chat_deepseek.h"  // (DeepSeek-V4.1)
+#include "../src/chat_nanbeige.h"  // (Nanbeige4.3)
 #include "../src/chat_jinja.h"
 #include "../src/image.h"
 #include "../src/audio.h"
@@ -308,8 +309,10 @@ class Server {
     // (Qwen4: its own template, src/chat.h render_qwen4; reasoning kept in earlier turns by default, preserve_thinking
     //  false drops it)
     q4_ = e.hp.qwen4;
-    q38_ = !q4_ && g.get_str("tokenizer.chat_template").find("reasoning_effort") != std::string::npos;
-    can_preserve_ = q4_ || (!q38_ && g.get_str("tokenizer.chat_template").find("preserve_thinking") != std::string::npos);
+    nanbeige_ = e.hp.nanbeige;
+    q38_ = !q4_ && !nanbeige_ && g.get_str("tokenizer.chat_template").find("reasoning_effort") != std::string::npos;
+    can_preserve_ = q4_ || nanbeige_ ||
+                    (!q38_ && g.get_str("tokenizer.chat_template").find("preserve_thinking") != std::string::npos);
     defaults_.temperature = (float)g.get_float("general.sampling.temp", 1.0);
     defaults_.top_p = (float)g.get_float("general.sampling.top_p", 0.95);
     defaults_.top_k = (int)g.get_int("general.sampling.top_k", 20);
@@ -398,7 +401,7 @@ class Server {
     // (an OCR model: its own task prompt, tools/server_ocr.h; after the saved files became image parts: the web UI
     //  sends its images as files)
     if (ocr_) body = ocr_request(body);
-    return chatinput::render(body, tok_, {.gemma = jinja_.get(), .inkling = ink_, .ds41 = ds41_,
+    return chatinput::render(body, tok_, {.gemma = jinja_.get(), .inkling = ink_, .ds41 = ds41_, .nanbeige = nanbeige_,
                                           .qwen38 = q38_, .qwen4 = q4_,
                                           .can_preserve = can_preserve_, .default_preserve = default_preserve_});
   }
@@ -566,7 +569,7 @@ class Server {
   Tokenizer& tok_;
   std::string model_id_, webui_;
   bool q38_ = false, gemma_ = false, ink_ = false;  // (ink_: Inkling 2, src/chat_inkling.h)
-  bool ds41_ = false;  // (DeepSeek-V4.1, src/chat_deepseek.h)
+  bool ds41_ = false, nanbeige_ = false;  // (DeepSeek-V4.1, Nanbeige4.3)
   int user_tok_ = -1;  // (Inkling 2, DeepSeek-V4.1: the token that opens a user message)
   bool rings_ = false;  // (ring caches, no recurrent state: a prefix is reused by rewind(), not snapshots)
 

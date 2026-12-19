@@ -48,13 +48,14 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
   float v[VPL];
   float ss = 0.0f;
   LOADF(v, src + VPL * lane, VPL)
+#define PRP (VPL < 8 ? VPL : 8)
+#ifndef NO_QKNORM
 #pragma unroll
   for (int i = 0; i < VPL; ++i) ss += v[i] * v[i];
   ss = sub_group_reduce_add(ss);
   float r = rsqrt(ss / HD + eps);
   __global const float* nw = isq ? qn : kn;
   // (norm weights, RoPE pairs and table in pieces of 8: whole-row copies spilled 4.6 KB per thread at HD 512)
-#define PRP (VPL < 8 ? VPL : 8)
 #pragma unroll
   for (int c0 = 0; c0 < VPL; c0 += PRP) {
     float nwv[PRP];
@@ -62,8 +63,48 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
 #pragma unroll
     for (int i = 0; i < PRP; ++i) v[c0 + i] *= r * nwv[i];
   }
-  // NEOX RoPE: element e pairs with e +- HD/2, which lives in lane l ^ 8
+#else
+  float r = 1.0f;
+  (void)qn;
+  (void)kn;
+#endif
+  // RoPE: NORM adjacent pairs (2p, 2p+1) within the same lane (-DROPE_NORM, e.g. Nanbeige), or NEOX (e, e +- HD/2)
   if (theta_base > 0.0f) {  // (uniform)
+#ifdef ROPE_NORM
+  __global const float* rtl = (__global const float*)(rt + (size_t)m * (HD / 2) + (VPL * lane) / 2);
+#pragma unroll
+  for (int c0 = 0; c0 < VPL; c0 += PRP) {
+    float rtv[PRP];
+#ifdef RT_TABLE
+    LOADF(rtv, rtl + c0, PRP)
+#else
+    if (rt) { LOADF(rtv, rtl + c0, PRP) }
+#endif
+#pragma unroll
+    for (int i = 0; i < PRP; i += 2) {
+      const int fi = (VPL * lane + c0 + i) / 2;
+      float c, sn;
+#ifdef RT_TABLE
+      c = rtv[i];
+      sn = rtv[i + 1];
+      (void)fi;
+#else
+      if (rt) {
+        c = rtv[i];
+        sn = rtv[i + 1];
+      } else {
+        float theta = (float)pos * pow(theta_base, -2.0f * (float)fi / (float)HD);
+        if (use_ff) theta /= ff[fi];
+        c = cos(theta);
+        sn = sin(theta);
+      }
+#endif
+      const float x0 = v[c0 + i], x1 = v[c0 + i + 1];
+      v[c0 + i] = x0 * c - x1 * sn;
+      v[c0 + i + 1] = x0 * sn + x1 * c;
+    }
+  }
+#else
   __global const float* rtl = (__global const float*)(rt + (size_t)m * (HD / 2) + (VPL * lane) % (HD / 2));
 #pragma unroll
   for (int c0 = 0; c0 < VPL; c0 += PRP) {
@@ -98,6 +139,7 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
       v[c0 + i] = e < HD / 2 ? v[c0 + i] * c - pv[i] * sn : v[c0 + i] * c + pv[i] * sn;
     }
   }
+#endif
   }
 #undef PRP
   float amax = 0.0f;

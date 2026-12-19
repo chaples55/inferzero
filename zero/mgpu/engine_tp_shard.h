@@ -265,11 +265,11 @@
     if (hp.inkling && !ink)
       throw std::runtime_error("multi-GPU (--gpus): Inkling 2 splits with its experts streamed (the default); "
                                "ARC_INK_RESIDENT=1 and ARC_ZERO_NO_STREAM run on one GPU");
-    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds && !ink) || (hp.hc && !fn) || hp.gemma ||
-        hp.qwen3)
+    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds && !ink && !hp.nanbeige) ||
+        (hp.hc && !fn) || hp.gemma || hp.qwen3)
       throw std::runtime_error("multi-GPU (--gpus) runs Qwen3.5 / 3.6 / 3.8 models (dense, the 35B-A3B MoE, Flash "
-                               "Next), DeepSeek-V4.1 and Inkling 2 (its experts streamed) only for now (this is " +
-                               hp.arch + ")");
+                               "Next), DeepSeek-V4.1, Inkling 2 (its experts streamed) and Nanbeige4.3 only for now "
+                               "(this is " + hp.arch + ")");
     if (r < 0 || r >= N) throw std::runtime_error("tensor parallel: bad rank");
     tpg_ = {hp.ssm_nk, hp.ssm_nv, hp.n_head, hp.n_head_kv, hp.n_ff, hp.n_ff_shexp, hp.n_vocab};
     auto need = [&](bool ok, const char* what) {
@@ -278,7 +278,7 @@
                                  "); try " + (N > 2 ? "2" : "1"));
     };
     // (k-heads in pairs: a pair's 2 x 128 v-values are one 256-value block of ssm_out's columns)
-    if (!ds && !ink)
+    if (!ds && !ink && !hp.nanbeige)
       need(hp.ssm_nk > 0 && hp.ssm_nk % 2 == 0 && hp.ssm_nk / 2 >= N && hp.ssm_nv % hp.ssm_nk == 0, "DeltaNet heads");
     // (MoE: fewer kv-heads than GPUs keeps the attention whole on every shard, it is a small part of the weights; or
     //  divides it by q-head where that splits evenly, see tp_att_qsplit_)
