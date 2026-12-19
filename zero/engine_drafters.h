@@ -126,7 +126,7 @@
   // cache kernel handles used every draft step
   cl_kernel k_dfl_conv_quant_ = nullptr, k_dfl_conv_add_ = nullptr, k_dfl_conv_add_norm_quant_ = nullptr,
             k_dfl_norm_rope_ = nullptr, k_dfl_norm_rope_qk_ = nullptr, k_dfl_attn_ = nullptr,
-            k_dfl_topk_ = nullptr, k_dfl_select_all_ = nullptr, k_dfl_kv_store_ = nullptr;
+            k_dfl_attn_q_ = nullptr, k_dfl_topk_ = nullptr, k_dfl_select_all_ = nullptr, k_dfl_kv_store_ = nullptr;
   // the selector codebooks (bf16 from safetensors, or quantized rows from a GGUF drafter)
   plat::FileMap dfl_fm_;  // (the safetensors file mapped, src/platform.h)
   const uint8_t* dfl_base_ = nullptr;
@@ -134,7 +134,7 @@
   std::unique_ptr<GgufFile> dfl_gf_;
   const GgufTensor *dfl_pred_t_ = nullptr, *dfl_succ_t_ = nullptr;
   bool dfl_base_2side_ = false;  // (conv base_kernel has separate input / output sides [2][K][E])
-  std::vector<float> dfl_lg_, dfl_hph_;
+  std::vector<float> dfl_lg_, dfl_hph_, dfl_mask_emb_;
   uint64_t dfl_steps_ = 0;
 
   struct StTensor { std::string dtype; std::vector<int64_t> shape; const uint8_t* data = nullptr; size_t n = 0; };
@@ -148,6 +148,7 @@
     dfl_gf_.reset();
     dfl_pred_t_ = dfl_succ_t_ = nullptr;
     dfl_base_2side_ = false;
+    dfl_mask_emb_.clear();
   }
   void dfl_open(const std::string& file) {
     if (!dfl_fm_.open(file.c_str())) throw std::runtime_error("cannot open " + file);
@@ -653,6 +654,12 @@
     if (!opt.dry) {
       dfl_x_h_ = (float*)zrt::host_alloc((size_t)2 * R * E * 4);
       host_ptrs_.push_back(dfl_x_h_);
+      // Pre-dequantize the mask token row once instead of 7x per draft step.
+      if (tok_embd_ && dfl_mask_ >= 0 && dfl_mask_ < hp.n_vocab) {
+        dfl_mask_emb_.resize((size_t)E);
+        const size_t rb = tok_embd_->nbytes / hp.n_vocab;
+        dequant_row(tok_embd_->type, tok_embd_->data + (size_t)dfl_mask_ * rb, E, dfl_mask_emb_.data());
+      }
     }
   }
   // the positions whose features this pass keeps: the last dfl_win_ of [p0, p0 + n)
@@ -751,13 +758,15 @@
     size_t gws[2] = {(size_t)E, (size_t)rows};
     run("dfl", k_dfl_conv_add_, 2, gws, nullptr);
   }
-  void dfl_conv_add_norm_quant(cl_mem x, cl_mem t, cl_mem base, int half_, cl_mem nw, int rows, cl_mem hout) {
+  void dfl_conv_add_norm_quant(cl_mem x, cl_mem t, cl_mem base, int half_, cl_mem nw, int rows, cl_mem hout,
+                               int r0 = 0) {
     if (!k_dfl_conv_add_norm_quant_) k_dfl_conv_add_norm_quant_ = kernel("ops", "", "dfl_conv_add_norm_quant");
     cl_mem b = dfl_base_2side_ && half_ == 1 ? from(base, (size_t)dfl_K_ * hp.n_embd * 4) : base;
     int ldd = 2 * dfl_K_ * (hp.n_embd / dfl_G_), h = half_, E = hp.n_embd, G = dfl_G_, K = dfl_K_, M = 16, a32 = 1;
+    int rr0 = r0, wh = hout ? 1 : 0;
     float eps = dfl_eps_;
     set_args(k_dfl_conv_add_norm_quant_, 0, x, t, dfl_dyn_, ldd, h, b, E, G, K, nw, M, eps, aq_, asc_, absum_,
-             hout, a32);
+             hout ? hout : dfl_h_, a32, rr0, wh);
     size_t gws[2] = {256, (size_t)rows}, lws[2] = {256, 1};
     run("dfl", k_dfl_conv_add_norm_quant_, 2, gws, lws);
     h8_last_K_ = -1;
@@ -816,14 +825,19 @@
       }
       float* const dst = dfl_x_h_ + (size_t)(dfl_x_half_ ^= 1) * 16 * E;
       const size_t rb = tok_embd_->nbytes / hp.n_vocab;
-      for (int r = 0; r < B; ++r) {
-        const int t = r == 0 ? tok : dfl_mask_;
-        dequant_row(tok_embd_->type, tok_embd_->data + (size_t)t * rb, E, &dst[(size_t)r * E]);
+      dequant_row(tok_embd_->type, tok_embd_->data + (size_t)tok * rb, E, dst);
+      if (dfl_mask_emb_.size() == (size_t)E) {
+        for (int r = 1; r < B; ++r) memcpy(&dst[(size_t)r * E], dfl_mask_emb_.data(), (size_t)E * 4);
+      } else {
+        for (int r = 1; r < B; ++r)
+          dequant_row(tok_embd_->type, tok_embd_->data + (size_t)dfl_mask_ * rb, E, &dst[(size_t)r * E]);
       }
       ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), dfl_x_->ptr, dst, (size_t)B * E * 4, nullptr, 0, nullptr));
     }
+    const bool fuse_o_q = B <= 8 && (dfl_nh_ & 1) == 0 && !q2mm_;
     if (!k_dfl_norm_rope_qk_) k_dfl_norm_rope_qk_ = kernel("ops", "", "dfl_norm_rope_qk");
-    if (!k_dfl_attn_) k_dfl_attn_ = kernel("ops", "", "dfl_attn");
+    if (fuse_o_q && !k_dfl_attn_q_) k_dfl_attn_q_ = kernel("ops", "-DDFL_FUSE_QUANT", "dfl_attn");
+    if (!fuse_o_q && !k_dfl_attn_) k_dfl_attn_ = kernel("ops", "", "dfl_attn");
     float eps = dfl_eps_, ts = std::pow(dfl_theta_, -2.0f / 128);
     const int hpg = dfl_nh_ / dfl_nkv_;
     const int n_qblk = (B * hpg + 15) / 16;
@@ -836,6 +850,7 @@
       ns = std::max(1, (nk_max + split_k - 1) / split_k);
     }
     const size_t nl = dfl_l_.size();
+    const int nd = std::min(B - 1, kMaxDrafts);
     dfl_norm(dfl_x_, 0, dfl_l_[0].in_norm, B, dfl_h_);
     for (size_t li = 0; li < nl; ++li) {
       auto& D = dfl_l_[li];
@@ -866,16 +881,23 @@
         int causal = dfl_causal_ ? 1 : 0;
         if (win - 1 > R)  // (the context ring holds R positions: an older one would already be overwritten)
           throw std::runtime_error("dfl_attn: window " + std::to_string(win) + " is longer than the context ring (" + std::to_string(R) + ")");
-        set_args(k_dfl_attn_, 0, q_buf, ldq, kb_buf, vb_buf, ldkv, D.rk, D.rv, R, st, rows, win, nh, nkv, dfl_o_,
-                 causal, dfl_part_, dfl_fcnt_, ns, split_k);
-        size_t gws[3] = {(size_t)256 * n_qblk, (size_t)dfl_nkv_, (size_t)ns}, lws[3] = {256, 1, 1};
-        run("dfl", k_dfl_attn_, 3, gws, lws);
-      }
-      {
-        int KK = QW, MM = 16, TT = B, a32 = 1, fused = 1, gelu = 0;
-        set_args(k_swiglu_, 0, dfl_o_, KK, MM, TT, aq_, asc_, absum_, a32, fused, gelu);
-        run_rows_quant("dfl", QW, B, 16);
-        h8_last_K_ = -1;
+        if (fuse_o_q) {
+          int M_pad = 16;
+          set_args(k_dfl_attn_q_, 0, q_buf, ldq, kb_buf, vb_buf, ldkv, D.rk, D.rv, R, st, rows, win, nh, nkv, dfl_o_,
+                   causal, dfl_part_, dfl_fcnt_, ns, split_k, M_pad, aq_, asc_, absum_);
+          size_t gws[3] = {(size_t)256 * n_qblk, (size_t)dfl_nkv_, (size_t)ns}, lws[3] = {256, 1, 1};
+          run("dfl", k_dfl_attn_q_, 3, gws, lws);
+          h8_last_K_ = -1;
+        } else {
+          set_args(k_dfl_attn_, 0, q_buf, ldq, kb_buf, vb_buf, ldkv, D.rk, D.rv, R, st, rows, win, nh, nkv, dfl_o_,
+                   causal, dfl_part_, dfl_fcnt_, ns, split_k);
+          size_t gws[3] = {(size_t)256 * n_qblk, (size_t)dfl_nkv_, (size_t)ns}, lws[3] = {256, 1, 1};
+          run("dfl", k_dfl_attn_, 3, gws, lws);
+          int KK = QW, MM = 16, TT = B, a32 = 1, fused = 1, gelu = 0;
+          set_args(k_swiglu_, 0, dfl_o_, KK, MM, TT, aq_, asc_, absum_, a32, fused, gelu);
+          run_rows_quant("dfl", QW, B, 16);
+          h8_last_K_ = -1;
+        }
       }
       linear("dfl", D.o, 16, dfl_t_, E, 0, 0, true);
       dfl_conv_add_norm_quant(dfl_x_, dfl_t_, D.abase, 1, D.post_norm, B, dfl_h_);
@@ -897,16 +919,14 @@
       if (li + 1 < nl)
         dfl_conv_add_norm_quant(dfl_x_, dfl_t_, D.mbase, 1, dfl_l_[li + 1].in_norm, B, dfl_h_);
       else
-        dfl_conv_add(dfl_x_, dfl_t_, D.mbase, 1, B);
+        dfl_conv_add_norm_quant(dfl_x_, dfl_t_, D.mbase, 1, dfl_norm_, nd, nullptr, 1);
     }
-    // the drafts' rows 1 .. nd: final norm, the target's (or reduced draft) head, the selector's projection
-    const int nd = std::min(B - 1, kMaxDrafts);
+    // the drafts' rows 1 .. nd: already normed & quantized into aq_/asc_/absum_ by the final layer's fused conv+norm
     const int n_run = std::min(nd, max_drafts);
     const bool use_dh = dfl_head_on();
     const int DV = use_dh ? draft_head_.N : V;
     const int rk = dfl_rank_, K = std::min(dfl_topk_, DV);
     cur_T_ = nd;
-    dfl_norm(dfl_x_, 1, dfl_norm_, nd, nullptr);
     linear("dfl_head", use_dh ? draft_head_ : lm_head_, 16, logits_, DV, 0, 0, true);
     linear("dfl", dfl_hproj_, 16, dfl_hp_, dfl_rank_, 0, 0, true);
     // drafts are kept while the drafter's own probability of the chosen path stays >= ARC_DFL_P (each draft verified
