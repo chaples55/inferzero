@@ -268,39 +268,32 @@ class WhisperEngine : public whisper::Backend {
       ln_quant(x_, pend ? y_ : nullptr, pend, D, A, L.ln1g, L.ln1b, Ap);
       pend = nullptr;
       gemm(L.qkv, Ap, qkv_, 3 * D);
-      if (wh_x8_attn_qkv_ok_) {
-        int n = A, d = D, nh = hp_.n_head;
-        set_args(wh_x8_attn_qkv_k_, 0, qkv_, L.qkv_b, n, d, nh, att_);
+      {
+        cl_kernel k = wk("wh_qkv_split");
+        int d = D, mp = Ap;
+        set_args(k, 0, qkv_, L.qkv_b, d, mp, q16_, k16_, v16_);
+        size_t g[2] = {(size_t)(D / 4), (size_t)Ap}, lw[2] = {16, 4};
+        const bool align_lw = (D % 64 == 0) && (Ap % 4 == 0);
+        run("qkv_split", k, 2, g, align_lw ? lw : nullptr);
+      }
+      if (wh_x8_attn_ok_) {
+        int n = A, mp = Ap, nh = hp_.n_head;
+        set_args(wh_x8_attn_k_, 0, q16_, k16_, v16_, n, mp, nh, att_);
         size_t g[2] = {(size_t)(A + 63) / 64 * 64, (size_t)hp_.n_head}, lw[2] = {64, 1};
-        run("enc_attn_x8", wh_x8_attn_qkv_k_, 2, g, lw);
+        run("enc_attn_x8", wh_x8_attn_k_, 2, g, lw);
       } else {
-        {
-          cl_kernel k = wk("wh_qkv_split");
-          int d = D, mp = Ap;
-          set_args(k, 0, qkv_, L.qkv_b, d, mp, q16_, k16_, v16_);
-          size_t g[2] = {(size_t)(D / 4), (size_t)Ap}, lw[2] = {16, 4};
-          const bool align_lw = (D % 64 == 0) && (Ap % 4 == 0);
-          run("qkv_split", k, 2, g, align_lw ? lw : nullptr);
+        if (!vit_attn_k_) {
+          const char* f = getenv("ARC_WH_FT");
+          const std::string ft = f ? std::string(" -DFT=") + f : std::string();
+          vit_attn_k_ = ok("vit_attn_rows", "-cl-intel-256-GRF-per-thread -DHD=64" + ft);
         }
-        if (wh_x8_attn_ok_) {
-          int n = A, mp = Ap, nh = hp_.n_head;
-          set_args(wh_x8_attn_k_, 0, q16_, k16_, v16_, n, mp, nh, att_);
-          size_t g[2] = {(size_t)(A + 63) / 64 * 64, (size_t)hp_.n_head}, lw[2] = {64, 1};
-          run("enc_attn_x8", wh_x8_attn_k_, 2, g, lw);
-        } else {
-          if (!vit_attn_k_) {
-            const char* f = getenv("ARC_WH_FT");
-            const std::string ft = f ? std::string(" -DFT=") + f : std::string();
-            vit_attn_k_ = ok("vit_attn_rows", "-cl-intel-256-GRF-per-thread -DHD=64" + ft);
-          }
-          int n = A, mp = Ap, nh = hp_.n_head;
-          set_args(vit_attn_k_, 0, q16_, k16_, v16_, n, mp, nh, att_);
-          static const int arsg = getenv("ARC_WH_ARSG") ? std::max(1, atoi(getenv("ARC_WH_ARSG"))) : 4;
-          // (16-lane sub-groups only, NO_SG8: a work-group of whole sub-groups, the block reads need all 16 lanes)
-          const size_t rows = cl_.sg8 ? (size_t)8 * arsg : ((size_t)8 * arsg + 15) / 16 * 16;
-          size_t g[2] = {((size_t)A + rows - 1) / rows * rows, (size_t)hp_.n_head}, lw[2] = {rows, 1};
-          run("enc_attn", vit_attn_k_, 2, g, lw);
-        }
+        int n = A, mp = Ap, nh = hp_.n_head;
+        set_args(vit_attn_k_, 0, q16_, k16_, v16_, n, mp, nh, att_);
+        static const int arsg = getenv("ARC_WH_ARSG") ? std::max(1, atoi(getenv("ARC_WH_ARSG"))) : 4;
+        // (16-lane sub-groups only, NO_SG8: a work-group of whole sub-groups, the block reads need all 16 lanes)
+        const size_t rows = cl_.sg8 ? (size_t)8 * arsg : ((size_t)8 * arsg + 15) / 16 * 16;
+        size_t g[2] = {((size_t)A + rows - 1) / rows * rows, (size_t)hp_.n_head}, lw[2] = {rows, 1};
+        run("enc_attn", vit_attn_k_, 2, g, lw);
       }
       quant(att_, D, Ap, A);
       gemm(L.out, Ap, y_, D);
@@ -412,11 +405,10 @@ class WhisperEngine : public whisper::Backend {
   int part_a_ = 0;
   ClRt cl_;
   std::string gemm_src_, wh_src_, wh_x8_src_;
-  bool wh_x8_gemm_ok_ = false, wh_x8_dpasw_ = false, wh_x8_split_ = false;
-  bool wh_x8_attn_ok_ = false, wh_x8_attn_qkv_ok_ = false;
+  bool wh_x8_gemm_ok_ = false, wh_x8_dpasw_ = false, wh_x8_split_ = false, wh_x8_attn_ok_ = false;
   bool wh_x8_sgx_tried_[3] = {false, false, false};  // (sgx = 8, 4, 2)
   cl_kernel wh_x8_gemm_k_[3] = {nullptr, nullptr, nullptr};
-  cl_kernel wh_x8_attn_k_ = nullptr, wh_x8_attn_qkv_k_ = nullptr;
+  cl_kernel wh_x8_attn_k_ = nullptr;
   cl_kernel dp4a_gemm_k_ = nullptr, vit_attn_k_ = nullptr;
   KernelParts ops_, dec_k_;  // (zero/kernels/ops*.cl, decode*.cl: see KernelParts)
   cl_mem tabs_ = nullptr;  // (decode.cl's tables: its GEMV takes them, Q8_0 reads none)
@@ -631,8 +623,8 @@ class WhisperEngine : public whisper::Backend {
       return false;
     }
   }
-  // Verify whisper_attn_x8 (HD=64) against vit_attn_rows on a non-multiple shape (ntiles32=3) with NaN padding.
-  bool check_x8_attn(bool split, double& worst_rel, std::string& err) {
+  // Verify whisper_attn_x8 (HD=64) against vit_attn_rows on a non-multiple shape with NaN padding sentinels.
+  bool check_x8_attn(double& worst_rel, std::string& err) {
     zrt::LaunchReal real_;
     struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
     cl_.soft_fail = true;
@@ -652,10 +644,9 @@ class WhisperEngine : public whisper::Backend {
     worst_rel = 0.0;
     err.clear();
     try {
-      const std::string defs = std::string("-cl-intel-256-GRF-per-thread") + (split ? " -DWX_SPLIT" : "");
-      cl_kernel xk = get("whisper_x8", defs, "whisper_attn_x8");
+      cl_kernel xk = get("whisper_x8", "-cl-intel-256-GRF-per-thread", "whisper_attn_x8");
       cl_kernel rk = ok("vit_attn_rows", "-cl-intel-256-GRF-per-thread -DHD=64");
-      const int n = 73, Mp = 96, nh = 4, hd = 64;
+      const int n = 53, Mp = 64, nh = 4, hd = 64;
       const size_t qkv_n = (size_t)nh * Mp * hd;
       std::vector<uint16_t> qh(qkv_n), kh(qkv_n), vh(qkv_n);
       uint32_t seed = 0xBEEF1234u;
@@ -724,100 +715,6 @@ class WhisperEngine : public whisper::Backend {
       return false;
     }
   }
-  // Verify fused whisper_attn_x8_qkv against vectorized wh_qkv_split + vit_attn_rows with NaN padding.
-  bool check_x8_attn_qkv(bool split, double& worst_rel, std::string& err) {
-    zrt::LaunchReal real_;
-    struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
-    cl_.soft_fail = true;
-    struct TmpBufs {
-      cl_command_queue q;
-      std::vector<cl_mem> v;
-      cl_mem add(ClRt& cl, size_t bytes, const void* host = nullptr) {
-        cl_mem m = cl.buffer(CL_MEM_READ_WRITE, bytes, host);
-        v.push_back(m);
-        return m;
-      }
-      ~TmpBufs() {
-        if (!v.empty()) clFinish(q);
-        for (cl_mem m : v) clReleaseMemObject(m);
-      }
-    } tmp{cl_.queue, {}};
-    worst_rel = 0.0;
-    err.clear();
-    try {
-      const std::string defs = std::string("-cl-intel-256-GRF-per-thread") + (split ? " -DWX_SPLIT" : "");
-      cl_kernel xk = get("whisper_x8", defs, "whisper_attn_x8_qkv");
-      cl_kernel sk = wk("wh_qkv_split");
-      cl_kernel rk = ok("vit_attn_rows", "-cl-intel-256-GRF-per-thread -DHD=64");
-      const int n = 73, Mp = 96, nh = 4, hd = 64, D = nh * hd;
-      const size_t qkv_f = (size_t)Mp * 3 * D;
-      const size_t qkv_h = (size_t)nh * Mp * hd;
-      std::vector<float> qkv(qkv_f);
-      std::vector<uint16_t> bh(3 * D);
-      uint32_t seed = 0xCAFE5678u;
-      const auto rnd = [&]() {
-        seed = seed * 1664525u + 1013904223u;
-        return (float)(seed >> 8) / 8388608.0f - 1.0f;
-      };
-      for (int c = 0; c < 3 * D; ++c) bh[c] = f32_to_fp16(rnd() * 0.25f);
-      for (int m = 0; m < Mp; ++m)
-        for (int c = 0; c < 3 * D; ++c)
-          qkv[(size_t)m * 3 * D + c] = (m >= n) ? NAN : rnd() * 1.5f;
-
-      cl_mem qkvb = tmp.add(cl_, qkv_f * 4, qkv.data());
-      cl_mem bb = tmp.add(cl_, bh.size() * 2, bh.data());
-      cl_mem qb = tmp.add(cl_, qkv_h * 2);
-      cl_mem kb = tmp.add(cl_, qkv_h * 2);
-      cl_mem vb = tmp.add(cl_, qkv_h * 2);
-      cl_mem ref_o = tmp.add(cl_, (size_t)n * D * 4);
-      cl_mem xmx_o = tmp.add(cl_, (size_t)n * D * 4);
-
-      int dd = D, mp = Mp, nn = n, nheads = nh;
-      set_args(sk, 0, qkvb, bb, dd, mp, qb, kb, vb);
-      const size_t sg[2] = {(size_t)(D / 4), (size_t)Mp}, sl[2] = {16, 4};
-      cl_int e = clEnqueueNDRangeKernel(cl_.queue, sk, 2, nullptr, sg, sl, 0, nullptr, nullptr);
-      if (e != CL_SUCCESS) throw std::runtime_error("wh_qkv_split launch failed: " + std::to_string(e));
-
-      set_args(rk, 0, qb, kb, vb, nn, mp, nheads, ref_o);
-      const size_t rows = 32;
-      const size_t rg[2] = {((size_t)n + rows - 1) / rows * rows, (size_t)nh}, rl[2] = {rows, 1};
-      e = clEnqueueNDRangeKernel(cl_.queue, rk, 2, nullptr, rg, rl, 0, nullptr, nullptr);
-      if (e != CL_SUCCESS) throw std::runtime_error("vit_attn_rows launch failed: " + std::to_string(e));
-
-      set_args(xk, 0, qkvb, bb, nn, dd, nheads, xmx_o);
-      const size_t xg[2] = {((size_t)n + 63) / 64 * 64, (size_t)nh}, xl[2] = {64, 1};
-      e = clEnqueueNDRangeKernel(cl_.queue, xk, 2, nullptr, xg, xl, 0, nullptr, nullptr);
-      if (e != CL_SUCCESS) throw std::runtime_error("whisper_attn_x8_qkv launch failed: " + std::to_string(e));
-
-      std::vector<float> ref_h((size_t)n * D), xmx_h((size_t)n * D);
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, ref_o, CL_TRUE, 0, ref_h.size() * 4, ref_h.data(), 0, nullptr, nullptr));
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, xmx_o, CL_TRUE, 0, xmx_h.size() * 4, xmx_h.data(), 0, nullptr, nullptr));
-      clFinish(cl_.queue);
-
-      for (int m = 0; m < n; ++m) {
-        double ss = 0.0, d = 0.0;
-        for (int c = 0; c < D; ++c) {
-          const float a = ref_h[(size_t)m * D + c], b = xmx_h[(size_t)m * D + c];
-          if (!std::isfinite(a) || !std::isfinite(b)) { worst_rel = INFINITY; break; }
-          ss += (double)a * a;
-          d = std::max(d, std::fabs((double)a - b));
-        }
-        if (!std::isfinite(worst_rel)) break;
-        const double rms = std::max(std::sqrt(ss / D), 1e-6);
-        if (d > 0.0) worst_rel = std::max(worst_rel, d / rms);
-      }
-      if (worst_rel < 5e-3) {
-        wh_x8_attn_qkv_k_ = xk;
-        return true;
-      }
-      return false;
-    } catch (const zrt::GpuWaitError&) {
-      throw;
-    } catch (const std::exception& e) {
-      err = e.what();
-      return false;
-    }
-  }
   // ARC_WH_XMX: 0 off (DP4a + vit_attn_rows baseline), 1 both + DPASW (default on 8-lane XMX),
   // 2 both plain DPAS (no DPASW), 3 GEMM XMX only, 4 attention XMX only.
   void init_wh_x8(const std::string& kernel_dir) {
@@ -864,24 +761,13 @@ class WhisperEngine : public whisper::Backend {
     if (want_attn) {
       double worst = 0.0;
       std::string err;
-      const bool attn_split = wh_x8_gemm_ok_ ? wh_x8_split_ : true;
-      if (check_x8_attn_qkv(attn_split, worst, err) || (attn_split && check_x8_attn_qkv(false, worst, err))) {
-        wh_x8_attn_qkv_ok_ = true;
-        zlog::eprintf("inferzero: Whisper XMX fused attention (whisper_attn_x8_qkv, HD=64) passed self-test"
+      if (check_x8_attn(worst, err)) {
+        wh_x8_attn_ok_ = true;
+        zlog::eprintf("inferzero: Whisper XMX attention (whisper_attn_x8, HD=64) passed self-test"
                       " (max rel diff %.2e)\n", worst);
       } else {
-        zlog::eprintf("inferzero: Whisper XMX fused attention unavailable (%s), trying split path\n",
+        zlog::eprintf("inferzero: Whisper XMX attention self-test failed (%s), falling back to vit_attn_rows\n",
                       err.empty() ? ("diff " + std::to_string(worst)).c_str() : err.c_str());
-      }
-      if (!wh_x8_attn_qkv_ok_) {
-        if (check_x8_attn(attn_split, worst, err) || (attn_split && check_x8_attn(false, worst, err))) {
-          wh_x8_attn_ok_ = true;
-          zlog::eprintf("inferzero: Whisper XMX attention (whisper_attn_x8, HD=64) passed self-test"
-                        " (max rel diff %.2e)\n", worst);
-        } else {
-          zlog::eprintf("inferzero: Whisper XMX attention self-test failed (%s), falling back to vit_attn_rows\n",
-                        err.empty() ? ("diff " + std::to_string(worst)).c_str() : err.c_str());
-        }
       }
     }
   }
@@ -923,10 +809,7 @@ class WhisperEngine : public whisper::Backend {
       const char* gpath = wh_x8_gemm_ok_ ? (wh_x8_dpasw_ ? "XMX DPASW (whisper_x8)" : "XMX DPAS (whisper_x8)")
                                          : "DP4a (gemm.cl)";
       zlog::eprintf("inferzero: the speech encoder (Whisper): int8 GEMMs%s on %s, attn on %s\n",
-                    two_ ? ", two passes," : "", gpath,
-                    wh_x8_attn_qkv_ok_ ? "XMX fused (whisper_attn_x8_qkv)"
-                    : wh_x8_attn_ok_   ? "XMX (whisper_attn_x8)"
-                                       : "vit_attn_rows");
+                    two_ ? ", two passes," : "", gpath, wh_x8_attn_ok_ ? "XMX (whisper_attn_x8)" : "vit_attn_rows");
     }
     if (w.raw && rows >= 1 && rows <= 8 && !two_ && !no_gemv) {
       int N = w.N, K = w.K, M = Mp, c0 = 0, a = 0;

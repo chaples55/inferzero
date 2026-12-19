@@ -10,11 +10,11 @@
 //    (hi 32-block first, then lo 32-block, in (s, j) order): bit-for-bit identical to DP4a gemm.cl.
 //    Requires M % 32 == 0, N % (16 * WX_SGX) == 0, K % 256 == 0, ldc % 4 == 0, c_off % 4 == 0.
 //
-// 2. whisper_attn_x8 / whisper_attn_x8_qkv: FP16 XMX bidirectional encoder self-attention (HD=64,
-//    q pre-scaled by 1/sqrt(64)), matching ops_vit.cl's vit_attn_rows layout (q, k, v f16 [nh][Mp][64];
-//    out f32 [n][nh*64]). _qkv reads qkv f32 [Mp][3D] + bias f16 [3D] directly, eliminating wh_qkv_split.
-//    8 sub-groups per work-group (64 query rows/WG), 32-key double-buffered SLM tiles (2x16-key sub-tiles
-//    per barrier), row-wise online softmax with native_exp2 to cut peak GRF pressure, and coalesced output stores.
+// 2. whisper_attn_x8: FP16 XMX bidirectional encoder self-attention (HD=64, q pre-scaled by 1/sqrt(64)),
+//    matching ops_vit.cl's vit_attn_rows layout (q, k, v f16 [nh][Mp][64]; out f32 [n][nh*64]).
+//    8 sub-groups per work-group (64 query rows/WG), K and V double-buffered and pre-transposed in SLM
+//    in 16-key spans using even/odd key pairing so P.V needs zero shuffles. All sums and online softmax
+//    stay in f32; Q, K, V, P are f16 (matching vit_x.cl).
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 #ifdef WX_SPLIT
@@ -101,7 +101,7 @@ inline void wx_store_a_chunk(__local uint* dst_buf, int j, int sx, const uint2* 
 // Exact FMA nesting order matches gemm.cl line 665 when called with h=1 first, then h=0:
 //   res[m] = fma(av_lo * dlo, (float)acc_lo, fma(av_hi * dhi, (float)acc_hi, res[m]))
 #define WX_ACC_TILE(t, r0, r1, a_sc, d0, d1, res0, res1)        \
-  {                                                             \
+  do {                                                          \
     const int o_ = (t) * 8;                                     \
     const float a0_ = intel_sub_group_shuffle((a_sc), 0);       \
     const float a1_ = intel_sub_group_shuffle((a_sc), 1);       \
@@ -127,8 +127,9 @@ inline void wx_store_a_chunk(__local uint* dst_buf, int j, int sx, const uint2* 
     res1[o_ + 5] = fma(a5_ * (d1), (float)(r1).s5, res1[o_ + 5]); \
     res1[o_ + 6] = fma(a6_ * (d1), (float)(r1).s6, res1[o_ + 6]); \
     res1[o_ + 7] = fma(a7_ * (d1), (float)(r1).s7, res1[o_ + 7]); \
-  }
+  } while (0)
 
+// Compute one 32-element half-chunk in two 2-tile DPAS(W) bursts.
 inline void wx_gemm_half_compute(const int8 b0, const int8 b1, const float d0, const float d1,
                                  const float4 av4, __local const uint* sa_half, int sx,
                                  float res0[WX_TM], float res1[WX_TM]) {
@@ -184,10 +185,10 @@ inline void wx_gemm_chunk(__global const uint* wqp, __global const uint* whp, __
   wx_gemm_half_compute(lo0, lo1, d4.s0, d4.s1, av_lo, sa_buf + (j * 2 + 0) * 256, sx, res0, res1);
 }
 
-// Compute all 4 chunks of superblock s while optionally pipelining superblock s+1's A loads into nxt_buf.
-// pref0 holds s+1 chunk 0 (prefetched before WX_BAR_WAIT so global latency overlaps barrier sync).
+// Compute all 4 chunks of superblock s while pipelining superblock s+1's A loads into nxt_buf.
+// pref_var holds s+1 chunk 0 (prefetched before WX_BAR_WAIT so global latency overlaps barrier sync).
 #define WX_RUN_SB_PIPE(s_idx, cur_buf, nxt_buf, pref_var)                                              \
-  {                                                                                                    \
+  do {                                                                                                 \
     wx_gemm_chunk(wqp, whp, asc, slm_a[cur_buf], M, m0, (s_idx), 0, sx, res0, res1);                   \
     wx_store_a_chunk(slm_a[nxt_buf], 0, sx, (pref_var));                                               \
     _Pragma("unroll") for (int j = 1; j < 4; ++j) {                                                    \
@@ -195,14 +196,12 @@ inline void wx_gemm_chunk(__global const uint* wqp, __global const uint* whp, __
       wx_gemm_chunk(wqp, whp, asc, slm_a[cur_buf], M, m0, (s_idx), j, sx, res0, res1);                 \
       wx_store_a_chunk(slm_a[nxt_buf], j, sx, (pref_var));                                             \
     }                                                                                                  \
-  }
-
+  } while (0)
 #define WX_RUN_SB_TAIL(s_idx, cur_buf)                                                                 \
-  {                                                                                                    \
-    _Pragma("unroll") for (int j = 0; j < 4; ++j) {                                                    \
+  do {                                                                                                 \
+    _Pragma("unroll") for (int j = 0; j < 4; ++j)                                                      \
       wx_gemm_chunk(wqp, whp, asc, slm_a[cur_buf], M, m0, (s_idx), j, sx, res0, res1);                 \
-    }                                                                                                  \
-  }
+  } while (0)
 
 // Grid: ((N / 16) * 8, M / 32), Local: (WX_SGX * 8, 1).
 // Each work-group computes 32 rows x (16 * WX_SGX) cols; each sub-group owns 16 cols (2 halves) x 32 rows.
@@ -239,8 +238,8 @@ __kernel void whisper_x8_gemm(__global const uint* restrict wq, __global const u
   }
 
   if (s_begin < s_end) {
-    uint2 pref[WX_RPS];
     // Preload first superblock into slm_a[0].
+    uint2 pref[WX_RPS];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       wx_load_a_chunk(aq_m0, K, s_begin, j, sx, pref);
@@ -298,9 +297,20 @@ __kernel void whisper_x8_gemm(__global const uint* restrict wq, __global const u
 // ============================================================================
 #define WXA_HD 64
 #define WXA_SG_WG 8  // 8 sub-groups x 8 query rows = 64 query rows per work-group
-#define WX_LOG2E 1.44269504088896340736f
 
-// Prefetch a 16-key tile [j0..j0+15] of K and V from f16 global memory into registers.
+inline float8 wx_max8(float8 v) {
+  return (float8)(sub_group_reduce_max(v.s0), sub_group_reduce_max(v.s1), sub_group_reduce_max(v.s2),
+                  sub_group_reduce_max(v.s3), sub_group_reduce_max(v.s4), sub_group_reduce_max(v.s5),
+                  sub_group_reduce_max(v.s6), sub_group_reduce_max(v.s7));
+}
+
+inline float8 wx_sum8(float8 v) {
+  return (float8)(sub_group_reduce_add(v.s0), sub_group_reduce_add(v.s1), sub_group_reduce_add(v.s2),
+                  sub_group_reduce_add(v.s3), sub_group_reduce_add(v.s4), sub_group_reduce_add(v.s5),
+                  sub_group_reduce_add(v.s6), sub_group_reduce_add(v.s7));
+}
+
+// Prefetch a 16-key tile [j0..j0+15] of K and V from global memory into registers.
 // Each of the 8 sub-groups loads 2 keys of K (e=0, 1) and 1 key-pair of V (c=sg).
 inline void wx_attn_prefetch_kv(__global const half* kh, __global const half* vh, int n, int j0,
                                 int sg, uint4* ke, uint4* ko, ushort8* ve, ushort8* vo) {
@@ -314,35 +324,6 @@ inline void wx_attn_prefetch_kv(__global const half* kh, __global const half* vh
                      : (ushort8)(0);
   *vo = (k_odd < n) ? intel_sub_group_block_read_us8((__global const ushort*)(vh + (size_t)k_odd * WXA_HD))
                     : (ushort8)(0);
-}
-
-inline uint4 wx_pack_k_qkv(__global const float* kp, const half2 bk[4], int lane) {
-  const float2 k0 = vload2(lane, kp + 0) + convert_float2(bk[0]);
-  const float2 k1 = vload2(lane, kp + 16) + convert_float2(bk[1]);
-  const float2 k2 = vload2(lane, kp + 32) + convert_float2(bk[2]);
-  const float2 k3 = vload2(lane, kp + 48) + convert_float2(bk[3]);
-  return (uint4)(
-      (uint)as_ushort(convert_half_rte(k0.s0)) | ((uint)as_ushort(convert_half_rte(k0.s1)) << 16),
-      (uint)as_ushort(convert_half_rte(k1.s0)) | ((uint)as_ushort(convert_half_rte(k1.s1)) << 16),
-      (uint)as_ushort(convert_half_rte(k2.s0)) | ((uint)as_ushort(convert_half_rte(k2.s1)) << 16),
-      (uint)as_ushort(convert_half_rte(k3.s0)) | ((uint)as_ushort(convert_half_rte(k3.s1)) << 16));
-}
-
-inline ushort8 wx_pack_v_qkv(__global const float* vp, const half8 bv) {
-  const float8 vf = as_float8(intel_sub_group_block_read8((__global const uint*)vp)) + convert_float8(bv);
-  return as_ushort8(convert_half8_rte(vf));
-}
-
-// Prefetch a 16-key tile [j0..j0+15] of K and V directly from f32 qkv [Mp][3D] + f16 bias.
-inline void wx_attn_prefetch_kv_qkv(__global const float* kh, __global const float* vh, int stride3d,
-                                    const half2 bk[4], const half8 bv, int n, int j0, int sg, int lane,
-                                    uint4* ke, uint4* ko, ushort8* ve, ushort8* vo) {
-  const int k_even = j0 + 2 * sg;
-  const int k_odd = k_even + 1;
-  *ke = (k_even < n) ? wx_pack_k_qkv(kh + (size_t)k_even * stride3d, bk, lane) : (uint4)(0u);
-  *ko = (k_odd < n) ? wx_pack_k_qkv(kh + (size_t)k_odd * stride3d, bk, lane) : (uint4)(0u);
-  *ve = (k_even < n) ? wx_pack_v_qkv(vh + (size_t)k_even * stride3d, bv) : (ushort8)(0);
-  *vo = (k_odd < n) ? wx_pack_v_qkv(vh + (size_t)k_odd * stride3d, bv) : (ushort8)(0);
 }
 
 // Store a prefetched 16-key tile into transposed SLM layouts ready for SIMD8 f16 DPAS:
@@ -371,147 +352,6 @@ inline void wx_attn_store_kv(int sg, int lane, uint4 ke, uint4 ko, ushort8 ve, u
   dst_v[7 * 64 + voff] = (uint)ve.s7 | ((uint)vo.s7 << 16);
 }
 
-// Per-row online softmax using native_exp2 and packing directly into pa.sR to eliminate
-// float8 tile_max / mn / corr / p0 / p1 and uint8 w0 / w1 temporaries (~40-56 GRFs saved).
-#define WXA_SM_ROW(R, is_first, v0, v1, s0, s1, mx, l, o, pa)                              \
-  {                                                                                        \
-    const float tm_ = sub_group_reduce_max(fmax((s0).s##R, (s1).s##R));                    \
-    if (is_first) {                                                                        \
-      (mx).s##R = tm_;                                                                     \
-    } else if (tm_ > (mx).s##R) {                                                          \
-      const float c_ = native_exp2(((mx).s##R - tm_) * WX_LOG2E);                          \
-      (mx).s##R = tm_;                                                                     \
-      (l).s##R *= c_;                                                                      \
-      (o)[0].s##R *= c_; (o)[1].s##R *= c_; (o)[2].s##R *= c_; (o)[3].s##R *= c_;          \
-      (o)[4].s##R *= c_; (o)[5].s##R *= c_; (o)[6].s##R *= c_; (o)[7].s##R *= c_;          \
-    }                                                                                      \
-    const float mx2_ = (mx).s##R * WX_LOG2E;                                               \
-    const float p0_ = (v0) ? native_exp2(fma((s0).s##R, WX_LOG2E, -mx2_)) : 0.0f;          \
-    const float p1_ = (v1) ? native_exp2(fma((s1).s##R, WX_LOG2E, -mx2_)) : 0.0f;          \
-    (l).s##R += p0_ + p1_;                                                                 \
-    (pa).s##R = as_int((uint)as_ushort(convert_half_rte(p0_)) |                            \
-                       ((uint)as_ushort(convert_half_rte(p1_)) << 16));                    \
-  }
-
-// Compute Q.K^T, row-wise online softmax, and P.V for one 16-key sub-tile in SLM.
-inline void wx_attn_compute_sub(__local const uint* sk, __local const uint* sv, const int8 qa[4],
-                                int j0, int n, int lane, bool is_first,
-                                float8* mx, float8* l, float8 o[8]) {
-  float8 s0 = (float8)(0.0f);
-  float8 s1 = (float8)(0.0f);
-#pragma unroll
-  for (int g = 0; g < 4; ++g) {
-    const int8 bk0 = WX_SLM_RD8(sk + (g * 2 + 0) * 64);
-    const int8 bk1 = WX_SLM_RD8(sk + (g * 2 + 1) * 64);
-    s0 = intel_sub_group_f16_f16_matrix_mad_k16(qa[g], bk0, s0);
-    s1 = intel_sub_group_f16_f16_matrix_mad_k16(qa[g], bk1, s1);
-  }
-
-  const int k_even = j0 + 2 * lane;
-  const bool v0 = (k_even < n);
-  const bool v1 = (k_even + 1 < n);
-  if (!v0) s0 = (float8)(-INFINITY);
-  if (!v1) s1 = (float8)(-INFINITY);
-
-  int8 pa;
-  WXA_SM_ROW(0, is_first, v0, v1, s0, s1, *mx, *l, o, pa);
-  WXA_SM_ROW(1, is_first, v0, v1, s0, s1, *mx, *l, o, pa);
-  WXA_SM_ROW(2, is_first, v0, v1, s0, s1, *mx, *l, o, pa);
-  WXA_SM_ROW(3, is_first, v0, v1, s0, s1, *mx, *l, o, pa);
-  WXA_SM_ROW(4, is_first, v0, v1, s0, s1, *mx, *l, o, pa);
-  WXA_SM_ROW(5, is_first, v0, v1, s0, s1, *mx, *l, o, pa);
-  WXA_SM_ROW(6, is_first, v0, v1, s0, s1, *mx, *l, o, pa);
-  WXA_SM_ROW(7, is_first, v0, v1, s0, s1, *mx, *l, o, pa);
-
-#pragma unroll
-  for (int d8 = 0; d8 < 8; ++d8) {
-    const int8 bv = WX_SLM_RD8(sv + d8 * 64);
-    o[d8] = intel_sub_group_f16_f16_matrix_mad_k16(pa, bv, o[d8]);
-  }
-}
-
-#undef WXA_SM_ROW
-
-// Coalesced row-major output store: 8 sub-group block writes (256 bytes = 4 cache lines) per row.
-#define WXA_STORE_ROW(R)                                                                     \
-  if (m0 + (R) < n) {                                                                        \
-    const float ir_ = 1.0f / sub_group_reduce_add(l.s##R);                                   \
-    __global uint* op_ = (__global uint*)(out + ((size_t)(m0 + (R)) * nh + h) * WXA_HD);     \
-    intel_sub_group_block_write(op_ + 0 * WX_SG, as_uint(o[0].s##R * ir_));                  \
-    intel_sub_group_block_write(op_ + 1 * WX_SG, as_uint(o[1].s##R * ir_));                  \
-    intel_sub_group_block_write(op_ + 2 * WX_SG, as_uint(o[2].s##R * ir_));                  \
-    intel_sub_group_block_write(op_ + 3 * WX_SG, as_uint(o[3].s##R * ir_));                  \
-    intel_sub_group_block_write(op_ + 4 * WX_SG, as_uint(o[4].s##R * ir_));                  \
-    intel_sub_group_block_write(op_ + 5 * WX_SG, as_uint(o[5].s##R * ir_));                  \
-    intel_sub_group_block_write(op_ + 6 * WX_SG, as_uint(o[6].s##R * ir_));                  \
-    intel_sub_group_block_write(op_ + 7 * WX_SG, as_uint(o[7].s##R * ir_));                  \
-  }
-
-inline void wx_attn_store_out(const float8 o[8], const float8 l, int m0, int n, int h, int nh,
-                              __global float* out) {
-  if (m0 < n) {
-    WXA_STORE_ROW(0);
-    WXA_STORE_ROW(1);
-    WXA_STORE_ROW(2);
-    WXA_STORE_ROW(3);
-    WXA_STORE_ROW(4);
-    WXA_STORE_ROW(5);
-    WXA_STORE_ROW(6);
-    WXA_STORE_ROW(7);
-  }
-}
-
-#undef WXA_STORE_ROW
-
-// Shared 32-key double-buffered SLM loop (2x16-key sub-tiles per barrier, halves barriers vs 16-key).
-#define WXA_RUN_LOOP(PREFETCH_FN)                                                              \
-  {                                                                                            \
-    const int ntiles32 = (n + 31) / 32;                                                        \
-    uint4 ke, ko;                                                                              \
-    ushort8 ve, vo;                                                                            \
-    PREFETCH_FN(0, &ke, &ko, &ve, &vo);                                                        \
-    wx_attn_store_kv(sg, lane, ke, ko, ve, vo, slm_k[0][0], slm_v[0][0]);                      \
-    if (16 < n) {                                                                              \
-      PREFETCH_FN(16, &ke, &ko, &ve, &vo);                                                     \
-      wx_attn_store_kv(sg, lane, ke, ko, ve, vo, slm_k[0][1], slm_v[0][1]);                    \
-    }                                                                                          \
-    WX_BAR_ARRIVE();                                                                           \
-    int t32 = 0;                                                                               \
-    for (; t32 + 1 < ntiles32; t32 += 2) {                                                     \
-      const int j0 = t32 * 32, jn = j0 + 32;                                                   \
-      PREFETCH_FN(jn, &ke, &ko, &ve, &vo);                                                     \
-      WX_BAR_WAIT();                                                                           \
-      wx_attn_compute_sub(slm_k[0][0], slm_v[0][0], qa, j0, n, lane, t32 == 0, &mx, &l, o);    \
-      wx_attn_store_kv(sg, lane, ke, ko, ve, vo, slm_k[1][0], slm_v[1][0]);                    \
-      const bool next_s1 = (jn + 16) < n;                                                      \
-      if (next_s1) PREFETCH_FN(jn + 16, &ke, &ko, &ve, &vo);                                   \
-      wx_attn_compute_sub(slm_k[0][1], slm_v[0][1], qa, j0 + 16, n, lane, false, &mx, &l, o);  \
-      if (next_s1) wx_attn_store_kv(sg, lane, ke, ko, ve, vo, slm_k[1][1], slm_v[1][1]);       \
-      WX_BAR_ARRIVE();                                                                         \
-                                                                                               \
-      const bool has_t2 = (t32 + 2) < ntiles32;                                                \
-      const int j1 = j0 + 32, jn2 = j1 + 32;                                                   \
-      if (has_t2) PREFETCH_FN(jn2, &ke, &ko, &ve, &vo);                                        \
-      WX_BAR_WAIT();                                                                           \
-      wx_attn_compute_sub(slm_k[1][0], slm_v[1][0], qa, j1, n, lane, false, &mx, &l, o);       \
-      if (has_t2) wx_attn_store_kv(sg, lane, ke, ko, ve, vo, slm_k[0][0], slm_v[0][0]);        \
-      const bool cur1_s1 = (j1 + 16) < n;                                                      \
-      const bool next2_s1 = has_t2 && (jn2 + 16) < n;                                          \
-      if (next2_s1) PREFETCH_FN(jn2 + 16, &ke, &ko, &ve, &vo);                                 \
-      if (cur1_s1)                                                                             \
-        wx_attn_compute_sub(slm_k[1][1], slm_v[1][1], qa, j1 + 16, n, lane, false, &mx, &l, o);\
-      if (next2_s1) wx_attn_store_kv(sg, lane, ke, ko, ve, vo, slm_k[0][1], slm_v[0][1]);      \
-      if (has_t2) WX_BAR_ARRIVE();                                                             \
-    }                                                                                          \
-    if (t32 < ntiles32) {                                                                      \
-      const int j0 = t32 * 32;                                                                 \
-      WX_BAR_WAIT();                                                                           \
-      wx_attn_compute_sub(slm_k[0][0], slm_v[0][0], qa, j0, n, lane, t32 == 0, &mx, &l, o);    \
-      if (j0 + 16 < n)                                                                         \
-        wx_attn_compute_sub(slm_k[0][1], slm_v[0][1], qa, j0 + 16, n, lane, false, &mx, &l, o);\
-    }                                                                                          \
-  }
-
 // Grid: (ceil(n / 64) * 64, nh), Local: (64, 1).
 // q, k, v: f16 [nh][Mp][64] (q pre-scaled by 1/8 = 0.125f); out: f32 [n][nh * 64].
 __attribute__((intel_reqd_sub_group_size(WX_SG)))
@@ -528,10 +368,12 @@ __kernel void whisper_attn_x8(__global const half* restrict q, __global const ha
   __global const half* kh = k + (size_t)h * Mp * WXA_HD;
   __global const half* vh = v + (size_t)h * Mp * WXA_HD;
 
-  // Double-buffered 32-key K and V tiles: 2 * 2 * (2 KB + 2 KB) = 16 KB SLM per work-group.
-  __local uint slm_k[2][2][512] __attribute__((aligned(64)));
-  __local uint slm_v[2][2][512] __attribute__((aligned(64)));
+  // Double-buffered K and V tiles: 2 * (2 KB + 2 KB) = 8 KB SLM per work-group.
+  __local uint slm_k[2][512] __attribute__((aligned(64)));
+  __local uint slm_v[2][512] __attribute__((aligned(64)));
 
+  // Preload 8 query rows x 64 dims in SIMD8 f16 DPAS A-operand layout (4 groups of 16 halves).
+  // Sub-groups with m0 >= n still participate in the barrier loop using clamped dummy rows and skip the store.
   int8 qa[4];
 #pragma unroll
   for (int g = 0; g < 4; ++g) {
@@ -550,69 +392,95 @@ __kernel void whisper_attn_x8(__global const half* restrict q, __global const ha
   float8 mx = (float8)(-INFINITY);
   float8 l = (float8)(0.0f);
 
-#define WXA_PF_F16(jpos, pke, pko, pve, pvo) wx_attn_prefetch_kv(kh, vh, n, (jpos), sg, (pke), (pko), (pve), (pvo))
-  WXA_RUN_LOOP(WXA_PF_F16)
-#undef WXA_PF_F16
+  // Preload first 16-key tile into buffer 0.
+  {
+    uint4 ke0, ko0;
+    ushort8 ve0, vo0;
+    wx_attn_prefetch_kv(kh, vh, n, 0, sg, &ke0, &ko0, &ve0, &vo0);
+    wx_attn_store_kv(sg, lane, ke0, ko0, ve0, vo0, slm_k[0], slm_v[0]);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
 
-  wx_attn_store_out(o, l, m0, n, h, nh, out);
-}
+  const int ntiles = (n + 15) / 16;
+  for (int t = 0; t < ntiles; ++t) {
+    const int j0 = t * 16;
+    const int cur = t & 1;
+    const bool has_next = (t + 1) < ntiles;
+    uint4 ke_n = (uint4)(0u), ko_n = (uint4)(0u);
+    ushort8 ve_n = (ushort8)(0), vo_n = (ushort8)(0);
+    if (has_next) wx_attn_prefetch_kv(kh, vh, n, j0 + 16, sg, &ke_n, &ko_n, &ve_n, &vo_n);
 
-// Fused QKV bias + scale + layout + FP16 XMX encoder self-attention (eliminates wh_qkv_split round-trip).
-// Grid: (ceil(n / 64) * 64, nh), Local: (64, 1).
-// qkv: f32 [Mp][3 * D]; b: f16 [3 * D]; out: f32 [n][nh * 64] (D = nh * 64).
-__attribute__((intel_reqd_sub_group_size(WX_SG)))
-__kernel void whisper_attn_x8_qkv(__global const float* restrict qkv, __global const half* restrict b,
-                                  int n, int D, int nh, __global float* restrict out) {
-  if (n <= 0) return;
-  const int sg = (int)get_sub_group_id();
-  const int lane = (int)get_sub_group_local_id();
-  const int h = (int)get_group_id(1);
-  const int m0 = (int)get_group_id(0) * 64 + sg * 8;
-  const int stride3d = 3 * D;
-
-  __global const float* qh = qkv + h * WXA_HD;
-  __global const float* kh = qkv + D + h * WXA_HD;
-  __global const float* vh = qkv + 2 * D + h * WXA_HD;
-  __global const half* bq = b + h * WXA_HD;
-  __global const half* bkp = b + D + h * WXA_HD;
-  __global const half* bvp = b + 2 * D + h * WXA_HD;
-
-  // Preload K/V biases in f16 (8 GRFs total) matching vload2 / block_read8 lane layouts.
-  half2 bk[4];
+    // S[8 rows][even/odd 8 keys] = Q[8][64] . K[64][8]^T
+    float8 s0 = (float8)(0.0f);
+    float8 s1 = (float8)(0.0f);
 #pragma unroll
-  for (int g = 0; g < 4; ++g) bk[g] = vload2(0, bkp + g * 16 + 2 * lane);
-  const half8 bv = (half8)(bvp[0 * 8 + lane], bvp[1 * 8 + lane], bvp[2 * 8 + lane], bvp[3 * 8 + lane],
-                           bvp[4 * 8 + lane], bvp[5 * 8 + lane], bvp[6 * 8 + lane], bvp[7 * 8 + lane]);
-
-  __local uint slm_k[2][2][512] __attribute__((aligned(64)));
-  __local uint slm_v[2][2][512] __attribute__((aligned(64)));
-
-  int8 qa[4];
-#pragma unroll
-  for (int g = 0; g < 4; ++g) {
-    const float2 bqf = convert_float2(vload2(0, bq + g * 16 + 2 * lane));
-    int x[8];
-#pragma unroll
-    for (int r = 0; r < 8; ++r) {
-      const int mr = min(m0 + r, n - 1);
-      const float2 q2 = (vload2(lane, qh + (size_t)mr * stride3d + g * 16) + bqf) * 0.125f;
-      x[r] = as_int((uint)as_ushort(convert_half_rte(q2.s0)) | ((uint)as_ushort(convert_half_rte(q2.s1)) << 16));
+    for (int g = 0; g < 4; ++g) {
+      const int8 bk0 = WX_SLM_RD8(slm_k[cur] + (g * 2 + 0) * 64);
+      const int8 bk1 = WX_SLM_RD8(slm_k[cur] + (g * 2 + 1) * 64);
+      s0 = intel_sub_group_f16_f16_matrix_mad_k16(qa[g], bk0, s0);
+      s1 = intel_sub_group_f16_f16_matrix_mad_k16(qa[g], bk1, s1);
     }
-    qa[g] = (int8)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+
+    if (j0 + 16 > n) {
+      const int k_even = j0 + 2 * lane;
+      if (k_even >= n) s0 = (float8)(-INFINITY);
+      if (k_even + 1 >= n) s1 = (float8)(-INFINITY);
+    }
+
+    // Online softmax step (skip rescaling when no row's running max increased).
+    const float8 tile_max = wx_max8(fmax(s0, s1));
+    if (t == 0) {
+      mx = tile_max;
+    } else {
+      const float8 mn = fmax(mx, tile_max);
+      if (sub_group_any(any(mn > mx))) {
+        const float8 corr = native_exp(mx - mn);
+        mx = mn;
+        l *= corr;
+#pragma unroll
+        for (int d8 = 0; d8 < 8; ++d8) o[d8] *= corr;
+      }
+    }
+
+    float8 p0 = native_exp(s0 - mx);
+    float8 p1 = native_exp(s1 - mx);
+    if (j0 + 16 > n) {
+      const int k_even = j0 + 2 * lane;
+      if (k_even >= n) p0 = (float8)(0.0f);
+      if (k_even + 1 >= n) p1 = (float8)(0.0f);
+    }
+    l += p0 + p1;
+
+    // Pack even/odd probabilities as f16 pairs for SIMD8 f16 DPAS A operand (zero shuffles).
+    const uint8 w0 = convert_uint8(as_ushort8(convert_half8_rte(p0)));
+    const uint8 w1 = convert_uint8(as_ushort8(convert_half8_rte(p1)));
+    const int8 pa = as_int8(w0 | (w1 << 16));
+
+    // O[8 rows][64 dims] += P[8][16 keys] . V[16 keys][64 dims]
+#pragma unroll
+    for (int d8 = 0; d8 < 8; ++d8) {
+      const int8 bv = WX_SLM_RD8(slm_v[cur] + d8 * 64);
+      o[d8] = intel_sub_group_f16_f16_matrix_mad_k16(pa, bv, o[d8]);
+    }
+
+    if (has_next) {
+      wx_attn_store_kv(sg, lane, ke_n, ko_n, ve_n, vo_n, slm_k[cur ^ 1], slm_v[cur ^ 1]);
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
   }
 
-  float8 o[8];
+  const float8 inv = 1.0f / wx_sum8(l);
+  if (m0 < n) {
+    const int d_lane = lane;
 #pragma unroll
-  for (int d8 = 0; d8 < 8; ++d8) o[d8] = (float8)(0.0f);
-  float8 mx = (float8)(-INFINITY);
-  float8 l = (float8)(0.0f);
-
-#define WXA_PF_QKV(jpos, pke, pko, pve, pvo) \
-  wx_attn_prefetch_kv_qkv(kh, vh, stride3d, bk, bv, n, (jpos), sg, lane, (pke), (pko), (pve), (pvo))
-  WXA_RUN_LOOP(WXA_PF_QKV)
-#undef WXA_PF_QKV
-
-  wx_attn_store_out(o, l, m0, n, h, nh, out);
+    for (int d8 = 0; d8 < 8; ++d8) {
+      const float8 x = o[d8] * inv;
+      const float xr[8] = {x.s0, x.s1, x.s2, x.s3, x.s4, x.s5, x.s6, x.s7};
+      const int d = d8 * 8 + d_lane;
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        if (m0 + r < n) out[((size_t)(m0 + r) * nh + h) * WXA_HD + d] = xr[r];
+      }
+    }
+  }
 }
-
-#undef WXA_RUN_LOOP
