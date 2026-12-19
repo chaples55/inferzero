@@ -14,9 +14,10 @@ namespace tp_rules {
 enum class Block {
   DeltaNet,      // Qwen3.5 / 3.6 / 3.8 recurrent layers
   Attention,     // full attention, split by kv-head groups (or by q-head: ARC_TP_ATT_QSPLIT)
-  InkAttention,  // Inkling 2's attention beside Attention's q / k / v / output: its gate, relative buckets, sinks,
-                 // clips and K / V convolutions, by the same heads
-  SharedExpert,  // a MoE layer's shared expert, by its FFN columns where the split divides it
+  InkAttention,    // Inkling 2's attention beside Attention's q / k / v / output: its gate, relative buckets, sinks,
+                   // clips and K / V convolutions, by the same heads
+  SparkAttention,  // Spark2.5's attention beside Attention's q / k / v / output: fused attn_qkv and head-wise gate
+  SharedExpert,    // a MoE layer's shared expert, by its FFN columns where the split divides it
   DenseFfn,      // a dense model's FFN, by FFN columns
 };
 
@@ -27,6 +28,7 @@ enum class Unit {
   QHeads,   // the shard's q-heads, per values a head from the tensor's rows (attn_q: query and gate rows)
   KvHeads,  // the shard's kv-heads, head_dim values a head
   QCols,    // the shard's q-heads' columns of an output projection, head_dim values a head
+  AttnQkv,  // fused attention [q | k | v], head_dim values a head (Spark2.5 attn_qkv)
   ShFfn,    // the shard's columns of the shared expert's FFN
   Ffn,      // the shard's FFN columns
 };
@@ -70,6 +72,8 @@ inline constexpr Rule kRules[] = {
     {Block::InkAttention, "attn_v_conv.weight", false, Unit::KvHeads, Per::Head},
     {Block::InkAttention, "attn_q_clip.weight", false, Unit::QHeads, Per::One},
     {Block::InkAttention, "attn_rel_clip.weight", false, Unit::QHeads, Per::One},
+    {Block::SparkAttention, "attn_qkv.weight", false, Unit::AttnQkv, Per::Head},
+    {Block::SparkAttention, "attn_gate.weight", false, Unit::QHeads, Per::One},
     {Block::SharedExpert, "ffn_gate_shexp.weight", false, Unit::ShFfn, Per::One},
     {Block::SharedExpert, "ffn_up_shexp.weight", false, Unit::ShFfn, Per::One},
     {Block::SharedExpert, "ffn_down_shexp.weight", true, Unit::ShFfn, Per::One},

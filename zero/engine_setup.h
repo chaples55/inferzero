@@ -41,6 +41,7 @@
     if (a == "qwen3" || a == "qwen3vl") return load_hparams_qwen3();
     if (a == "deepseek41") return load_hparams_ds41();
     if (a == "inkling2" || a == "inkling2_loop") return load_hparams_inkling();  // (zero/engine_inkling.h)
+    if (a == "spark2_5") return load_hparams_spark();  // (zero/engine_spark.h)
     if (a != "qwen35" && a != "qwen35moe" && a != "qwen4exp") throw std::runtime_error("unsupported architecture: " + a);
     hp.moe = a == "qwen35moe" || a == "qwen4exp";
     hp.hc = a == "qwen4exp";
@@ -368,7 +369,7 @@
   // the shards of a split model included. With it unset every build option and buffer is as before
   bool kv_v4r() const {
     static const bool on = getenv("ARC_KV_V4R") && atoi(getenv("ARC_KV_V4R")) != 0;
-    return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !hp.qwen3 && !hp.ds41 && !hp.inkling &&
+    return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !hp.qwen3 && !hp.ds41 && !hp.inkling && !hp.spark &&
            hp.head_dim == 256;
   }
   std::string v4r_opt() const { return kv_v4r() ? " -DV4R" + v4w_opt() : ""; }

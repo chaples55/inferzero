@@ -62,7 +62,8 @@
         force_tool = gemma_ ? "<|tool_call>call:" + (fname.empty() ? std::string() : fname + "{")
                      : ds41_ ? std::string(deepseek::kNlCalls) + "\n" + deepseek::kInvoke +
                                    (fname.empty() ? std::string() : fname + "\">\n")
-                            : "<tool_call>\n<function=" + (fname.empty() ? std::string() : fname + ">\n");
+                     : spark_ ? "<tool_call>" + (fname.empty() ? std::string() : fname + "<arg_key>")
+                              : "<tool_call>\n<function=" + (fname.empty() ? std::string() : fname + ">\n");
       }
     }
     // response_format: the answer is JSON (an object; with json_schema one that fits the schema)
@@ -89,8 +90,8 @@
       const char* e = getenv("ARC_TOOL_CONSTRAINT");
       if (input.constrain_tools && offered.is_array() && offered.size() && !no_calls && !(e && std::string(e) == "0")) {
         if (gemma_) tcc = std::make_unique<tcon::GemmaCall>(offered);
-        // Inkling 2 and DeepSeek have no tool constraint yet.
-        else if (!ink_ && !ds41_) tcc = std::make_unique<tcon::QwenCall>(offered);
+        // Inkling 2, DeepSeek and Spark2.5 have no tool constraint yet.
+        else if (!ink_ && !ds41_ && !spark_) tcc = std::make_unique<tcon::QwenCall>(offered);
         if (tcc && tcc->empty()) tcc.reset();
       }
       // (a tool's parameters keep what cannot be enforced, format "uri" and the like, since harnesses send them: not
@@ -127,7 +128,8 @@
     // 3 of 4 times without it on an A770, with it 0 of 4 there and 1 of 4 on a Pro B60 (#210; llama.cpp's CPU path
     // circles too: the model's, not the engine's)
     // (not DeepSeek-V4.1: nothing measured there that asks for it)
-    const float think_pp = !gemma_ && !ds41_ && !body["presence_penalty"].is_number() ? 1.5f : sp.presence_penalty;
+    const float think_pp =
+        !gemma_ && !ds41_ && !spark_ && !body["presence_penalty"].is_number() ? 1.5f : sp.presence_penalty;
     if (body["frequency_penalty"].is_number()) sp.frequency_penalty = (float)body["frequency_penalty"].as_number();
     if (body["repeat_penalty"].is_number()) sp.repeat_penalty = (float)body["repeat_penalty"].as_number();
     if (body["repeat_last_n"].is_number()) sp.repeat_last_n = (int)body["repeat_last_n"].as_clamped(64, -1, INT_MAX);
@@ -541,6 +543,7 @@
     }
     else if (ink_) parser_p = std::make_unique<inkling::OutputParser>();  // (Inkling 2: src/chat_inkling.h)
     else if (ds41_) parser_p = std::make_unique<deepseek::OutputParser>(co.enable_thinking);
+    else if (spark_) parser_p = std::make_unique<spark::OutputParser>(co.enable_thinking, tools);
     else parser_p = std::make_unique<chat::OutputParser>(co.enable_thinking, tools);
     chat::OutputParserBase& parser = *parser_p;
     std::vector<int> gen;
@@ -649,8 +652,9 @@
       rs.sse_event(chunk(id, created, d0, Json()).dump());
     }
     // (Qwen4, DeepSeek-V4.1: "</think>" alone, as their formats write a closed reasoning: no newlines around it)
-    const std::vector<int> close_think = tok_.encode(gemma_ ? "<channel|>" : ink_ ? "<|end_message|><|message_model|><|content_text|>"
-                                                     : q4_ || ds41_ ? "</think>" : "\n</think>\n\n", true);
+    const std::vector<int> close_think = tok_.encode(
+        gemma_ ? "<channel|>" : ink_ ? "<|end_message|><|message_model|><|content_text|>"
+        : q4_ || ds41_ || spark_ ? "</think>" : "\n</think>\n\n", true);
     bool in_think = co.enable_thinking;
     int think_n = 0;
     std::vector<int> forced;  // tokens to emit instead of sampling (budget-forced end of reasoning)

@@ -70,6 +70,7 @@ namespace chatinput {
 
   struct ModelTemplate {
     const JinjaChat* gemma = nullptr;
+    const JinjaChat* spark = nullptr;
     bool inkling = false, ds41 = false;
     bool qwen38 = false, qwen4 = false;
     bool can_preserve = false, default_preserve = false;
@@ -128,6 +129,11 @@ namespace chatinput {
       const Json level = re.is_number() || (re.is_string() && !re.as_string().empty()) ? re : Json();
       if (model.ds41) p.text = deepseek::render(messages, rendered_tools, co.enable_thinking, level);
       else p.text = inkling::render(messages, rendered_tools, co.enable_thinking ? level : Json("none"));
+    } else if (model.spark) {
+      const std::string se = !co.enable_thinking ? std::string()
+                             : (effort == "low" || effort == "medium") ? "low"
+                                                                       : "high";
+      p.text = model.spark->render(messages, rendered_tools, true, co.enable_thinking, se);
     } else if (model.gemma) p.text = model.gemma->render(rmsgs, rendered_tools, true, co.enable_thinking);
     else if (model.qwen4) p.text = chat::render_qwen4(messages, rendered_tools, co);
     else p.text = chat::render(messages, rendered_tools, co, model.qwen38);

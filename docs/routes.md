@@ -77,6 +77,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `ops.cl` | `outch_add` | Phase 2 | opt-in (`ARC_OUTCH=1`, accuracy only): a product's missing part, the residual's outlier channel times the weight's column; a GEMM epilogue, or deleted, after the owners' coding task tests | KL against f32 (prompt and decode); the logits bit for bit with it off | old default |
 | `ops.cl` | `rmsnorm_h8r` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
 | `ops.cl` | `rmsnorm_quant` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
+| `ops.cl` | `spark_gate_quant` | Phase 3: Spark-X2.5 / 2.6 | GEMM prologue / epilogue (head-wise sigmoid gate and quantization for wo) | tiny Spark model (make_tiny_spark), contributor | old default |
 | `ops.cl` | `swiglu_quant` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
 | `ops.cl` | `wcopy_w` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
 | `ops.cl` | `wh_gelu_quant` | Phase 3: encoders | stays Whisper's; moves to the encoder's file (names table) | contributor with Whisper | old default |

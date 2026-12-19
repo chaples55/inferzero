@@ -242,6 +242,7 @@
       }
     if (hp.ds41) alloc_ds41();
     if (hp.inkling) alloc_inkling();
+    if (hp.spark) alloc_spark();
     // (DeepSeek-V4.1: with ARC_DS_LM only, zero/engine_ds41.h; not Inkling; lm_late: once the cache's size is known)
     if (lm_stream_alloc() && !lm_late()) alloc_lm_stream();
     fill(x_, M * hp.hce() * 4);

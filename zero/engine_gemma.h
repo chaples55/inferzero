@@ -2,42 +2,9 @@
 // A part of class Engine (zero/engine.h), included inside the class body at the place it was cut from: not a
 // header of its own. Split out of engine.h unchanged on 2026-10-23 (QUEUE F26.3).
 
-  // ---------------------------------------------------------------- Gemma 4 layers
-  void layer_gemma_attn(Layer& L, int T, int Mp) {
-    const int E = hp.n_embd, nh = hp.n_head, nkv = L.nkv, hd = L.hd, hpg = nh / nkv;
-    const int ldq = (nh + 2 * nkv) * hd;
-    const int a_in = act32_for(false);
-    if (!attn_in_ready_) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
-    attn_in_ready_ = false;
-    const bool own_kv = L.kv_src < 0;
-    linear("gemm_q", L.wq, Mp, big_, ldq, 0, 0, a_in);
-    if (own_kv) {
-      linear("gemm_k", L.wk, Mp, big_, ldq, nh * hd, 0, a_in);
-      if (L.has_v) linear("gemm_v", L.wv, Mp, big_, ldq, (nh + nkv) * hd, 0, a_in);
-    }
-    const std::string kdef = kf16_ ? " -DK_F16" : "";  // (ARC_G4_KF16: f16 K rows, written and read in f16)
-    const std::string hdo = "-DHD=" + std::to_string(hd) + sb_opt(hd) + " -DRT_TABLE" + kdef;  // (the RoPE table always passed)
-    const int win = L.swa ? hp.n_swa : 0;
-    // RoPE, the K / V writes into the ring (or cache) and the q rows for the attention: rows r0 .. r0 + Tq of the pass
-    // at position p0 (a batched pass: per sequence, in its slot)
-    auto prep = [&](int r0, int Tq, int p0) {
-      // (the large register file: it spilled 8.8 KB per thread; E4B 8K prompt 676 -> 685 tok/s, decode 20.4 -> 20.7;
-      //  ARC_GPREP_GRF=128: the default file)
-      static const bool gprep_small = getenv("ARC_GPREP_GRF") && std::string(getenv("ARC_GPREP_GRF")) == "128";
-      cl_kernel k = kernel("ops", (gprep_small ? std::string() : std::string("-cl-intel-256-GRF-per-thread ")) + hdo,
-                           "attn_prep_g");
-      // (Gemma 4: no 1/sqrt(d))
-      float eps = hp.eps, base = L.swa ? hp.rope_base_swa : hp.rope_base, qscale = 1.0f;
-      int pp = p0, hv = L.has_v ? 1 : 0, uff = L.rope_ff ? 1 : 0, cap = L.cap, nn = nh, nk = nkv, ld = ldq,
-          TT = Tq;
-      cl_mem rt = base > 0.0f ? rope_table(L.swa ? 0 : 1, hd, base, L.rope_ff, Tq) : rope_tab_[0];
-      set_args(k, 0, from(big_, (size_t)r0 * ldq * 4), ld, nn, nk, hv, L.q_norm, L.k_norm, TT, pp, eps, base,
-               L.rope_ff ? L.rope_ff : L.q_norm, uff, qscale, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, rt);
-      int f16 = L.i8 ? 1 : 3;  // (the f32 query and the float K / V rows for attn_fa_g; 2: no int8 copy)
-      set_args(k, 22, f16, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc);
-      size_t gws[2] = {(size_t)(nh + (own_kv ? nkv : 0)) * 16, (size_t)Tq}, lws[2] = {16, 1};
-      run("attn_prep", k, 2, gws, lws);
-    };
+  // Shared float SWA / global attention (attn_fa_g / attn_fa_gc / attn_fa_gh) for Gemma 4 and Spark2.5.
+  void gemma4_fa_run(const Layer& L, int r0, int n, int p0, const std::string& kdef) {
+    const int nh = hp.n_head, nkv = L.nkv, hd = L.hd, hpg = nh / nkv, win = L.swa ? hp.n_swa : 0;
     // (two-pass mode: float attention over the f16 rows for every pass; rows r0 .. r0 + n at position p0)
     // (prompt chunks of the sliding layers (head 256): 32 rows per work-group sharing each key block in local memory;
     //  the global layers (head 512) do better without, but with 2 q heads per sub-group instead of 4 (11.4 KB spill
@@ -60,102 +27,123 @@
     // (generation / verification, <= 8 rows: flash-decoding, the key range split over many sub-groups and combined;
     //  ARC_FA_SPLIT=0: one sub-group per (row, q-head pair) over every key, as the prompt kernel)
     static const bool fa_split = !getenv("ARC_FA_SPLIT") || atoi(getenv("ARC_FA_SPLIT")) != 0;
-    auto fa_g = [&](int r0, int n, int p0) {
-      if (g4_att8_ && !L.swa && n > 8 && batch_.empty() && hd == 512) {
-        // E2B / E4B prompt chunks, global layers: attn_ps on the int8 copy (head dims over 4 sub-groups of 4 q heads;
-        // 8 tokens per work-group, as before 2026-10-22: 870 -> 619 ms per layer at 13,921 tokens then)
-        const int tpw = hpg == 16 ? 2 : 8, lsz = 16 * (hpg / 4) * tpw * 4;
-        cl_kernel kp = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=512 -DHPG=" + std::to_string(hpg) + " -DHS=2 -DTPW=" +
-                                         std::to_string(tpw) + " -DPNS=4 -DPHG=4 -DPTT=1" + sb_opt(hd), "attn_ps");
-        int pp = p0, cap = L.cap, nn = nh, TT = n, w = win;
-        set_args(kp, 0, from(qi_, (size_t)r0 * nh * hd), from(qsc_, (size_t)r0 * nh * (hd / 64) * 4), L.kq, L.ksc, L.vq,
-                 L.vsc, cap, nn, pp, TT, from(o_, (size_t)r0 * nh * hd * 4), w);
-        size_t gws[2] = {(size_t)(n + tpw - 1) / tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
-        run("attn_global", kp, 2, gws, lws);
-        return;
-      }
-      if (fa_split && n <= 8) {
-        const int gq = gq_div(hpg, fa_gq ? fa_gq : hd >= 512 ? 2 : 4);
-        const std::string fd = "-cl-intel-256-GRF-per-thread -DFA_G -DFA_SPLIT -DHD=" + std::to_string(hd) + " -DGQ=" +
-                               std::to_string(gq) + kdef;
-        cl_kernel k = kernel("ops", fd, "attn_fa_g");
-        // (splits of the launch: those of its widest row, as the kernel computes them)
-        const int nlo = L.swa ? nc_lo_ : -1, nhi = L.swa ? nc_hi_ : -1, last = p0 + n - 1;
-        int hi = last, lo0 = win > 0 ? std::max(0, p0 - win + 1) : 0;
-        if (nhi >= p0 && nlo <= last) hi = std::max(hi, nhi);
-        const int nb = hi / 16 - lo0 / 16 + 1, ns = std::min(64, (nb + 7) / 8);
-        if (!fa_part_) fa_part_ = buf((size_t)8 * hp.n_head * 64 * (std::max({hp.head_dim, hp.hd_swa, hp.hd_full}) + 2) * 4);
-        int cp = L.cap, nn = nh, nk = nkv, pp = p0, MM = n, w = win, sg = ns, nl = nlo, nh2 = nhi;
-        set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM,
-                 from(o_, (size_t)r0 * nh * hd * 4), w, nl, nh2, sg, fa_part_);
-        size_t gws[3] = {16, (size_t)(nh / gq), (size_t)n * ns}, lws[3] = {16, 1, 1};
-        run(L.swa ? "attn_swa" : "attn_global", k, 3, gws, lws);
-        cl_kernel kc2 = kernel("ops", fd, "attn_fa_gc");
-        set_args(kc2, 0, fa_part_, nn, pp, MM, from(o_, (size_t)r0 * nh * hd * 4), w, nl, nh2);
-        size_t g2[3] = {(size_t)hd, (size_t)nh, (size_t)n};
-        run(L.swa ? "attn_swa" : "attn_global", kc2, 3, g2, nullptr);
-        return;
-      }
-      // (at most 64 output floats per lane, q heads x dims: with 4 sub-groups the 12B's 16 q heads held 128, spilled
-      //  6.4 KB per thread and made its global attention slower, 3.4 -> 4.4-4.9 s for a 4K prompt; DeepSeek's audit)
-      // (head 256, the sliding layers: 4 sub-groups and up to 4 rows; 26B, 4K prompt: sliding attention 4.17 -> 2.26 s
-      //  instead of attn_fa_g with 32 rows)
-      const int fa_fs = fa_fs_env ? fa_fs_env : hd >= 512 ? 8 : hd >= 256 ? 4 : 2;  // (head 128: 2, 4 dims per lane)
-      if (fa_gh && n > 8 && hd >= 128 && hpg * (hd / fa_fs / 16) <= 64 && hd % (fa_fs * 16) == 0 &&
-          (hd / fa_fs / 16 == 4 || hd / fa_fs / 16 == 8 || hd / fa_fs / 16 == 16)) {
-        const int fa_gr = fa_gr_env ? fa_gr_env : std::clamp(64 / (hpg * (hd / fa_fs / 16)), 1, 4);
-        const int fa_kb = fa_kb_env ? fa_kb_env : hd < 512 && hpg * fa_gr <= 8 ? 2 : 1;
-        // (ARC_FA_HL=n: n of the kv head's q heads per work-group, hpg / n work-groups per kv head: fewer output floats
-        //  per lane (the 12B's 16 heads spill 416 B per thread), each key row read hpg / n times; bit-identical.
-        //  Opt-in: the 12B's 32K prompt 375 s as it is (with --prof), 418 s with 8, 564 s with 4, 2026-11-12; with
-        //  ARC_FA_GR=2 866 s (7.5 KB spilled), ARC_FA_FS=4 1,018 s: the spill does not bound it, the key reads do. The
-        //  gate and the GR / KB defaults above still count all hpg heads: HL only splits a shape the gate took)
-        static const int fa_hl_env = getenv("ARC_FA_HL") ? atoi(getenv("ARC_FA_HL")) : 0;
-        const int fa_hl = fa_hl_env > 0 && fa_hl_env < hpg && hpg % fa_hl_env == 0 ? fa_hl_env : hpg;
-        // (ARC_FA_QB=2 / 4, opt-in: chunks of 16 dims per query read in the scores, one key block per step only;
-        //  bit-identical. bench\gattn_bench, the 12B's global layers: 32K deep, 512 / 4096 queries 574 -> 484 / 4,067 ->
-        //  3,432 ms; but the engine's 32K prompt measured attn_global 133.3 -> 162.2 s with it, and in the reverse
-        //  order 133.7 against 139.1 s (2026-11-11): not the default. The 26B's 8 q heads per kv head:
-        //  565 -> 636 ms in the bench)
-        static const int fa_qb_env = getenv("ARC_FA_QB") ? atoi(getenv("ARC_FA_QB")) : 1;
-        const int fa_qb = fa_kb == 1 && (fa_qb_env == 2 || fa_qb_env == 4) ? fa_qb_env : 1;
-        cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DFA_GH -DHD=" + std::to_string(hd) + " -DHPG=" +
-                                        std::to_string(hpg) + " -DFS=" + std::to_string(fa_fs) + " -DGR=" + std::to_string(fa_gr) +
-                                        (fa_hl < hpg ? " -DHL=" + std::to_string(fa_hl) : std::string()) +
-                                        " -DKB=" + std::to_string(fa_kb) + (fa_qb > 1 ? " -DFA_QB=" + std::to_string(fa_qb) : std::string()) + kdef,
-                             "attn_fa_gh");
-        int cp = L.cap, nn = nh, nk = nkv, pp = p0, MM = n, w = win, nlo = L.swa ? nc_lo_ : -1, nhi = L.swa ? nc_hi_ : -1;
-        set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM,
-                 from(o_, (size_t)r0 * nh * hd * 4), w, nlo, nhi);
-        size_t gws[3] = {(size_t)16 * fa_fs, (size_t)nkv * (hpg / fa_hl), (size_t)(n + fa_gr - 1) / fa_gr}, lws[3] = {(size_t)16 * fa_fs, 1, 1};
-        run(L.swa ? "attn_swa" : "attn_global", k, 3, gws, lws);
-        return;
-      }
+    if (g4_att8_ && !L.swa && n > 8 && batch_.empty() && hd == 512) {
+      // E2B / E4B prompt chunks, global layers: attn_ps on the int8 copy (head dims over 4 sub-groups of 4 q heads;
+      // 8 tokens per work-group, as before 2026-10-22: 870 -> 619 ms per layer at 13,921 tokens then)
+      const int tpw = hpg == 16 ? 2 : 8, lsz = 16 * (hpg / 4) * tpw * 4;
+      cl_kernel kp = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=512 -DHPG=" + std::to_string(hpg) + " -DHS=2 -DTPW=" +
+                                       std::to_string(tpw) + " -DPNS=4 -DPHG=4 -DPTT=1" + sb_opt(hd), "attn_ps");
+      int pp = p0, cap = L.cap, nn = nh, TT = n, w = win;
+      set_args(kp, 0, from(qi_, (size_t)r0 * nh * hd), from(qsc_, (size_t)r0 * nh * (hd / 64) * 4), L.kq, L.ksc, L.vq,
+               L.vsc, cap, nn, pp, TT, from(o_, (size_t)r0 * nh * hd * 4), w);
+      size_t gws[2] = {(size_t)(n + tpw - 1) / tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
+      run("attn_global", kp, 2, gws, lws);
+      return;
+    }
+    if (fa_split && n <= 8) {
       const int gq = gq_div(hpg, fa_gq ? fa_gq : hd >= 512 ? 2 : 4);
-      // (sliding: 32 rows 4.43 -> 4.16 s; 64: too large. FA_ROWS copies f32 K rows as words: one row with f16 K)
-      const int R = n <= 8 || kf16_ ? 1 : fa_rows ? fa_rows : hd >= 512 ? 1 : 32;
-      cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DFA_G -DHD=" + std::to_string(hd) + " -DGQ=" +
-                                      std::to_string(gq) + (R > 1 ? " -DFA_ROWS=" + std::to_string(R) : std::string()) + kdef,
-                           "attn_fa_g");
+      const std::string fd = "-cl-intel-256-GRF-per-thread -DFA_G -DFA_SPLIT -DHD=" + std::to_string(hd) + " -DGQ=" +
+                             std::to_string(gq) + kdef;
+      cl_kernel k = kernel("ops", fd, "attn_fa_g");
+      // (splits of the launch: those of its widest row, as the kernel computes them)
+      const int nlo = L.swa ? nc_lo_ : -1, nhi = L.swa ? nc_hi_ : -1, last = p0 + n - 1;
+      int hi = last, lo0 = win > 0 ? std::max(0, p0 - win + 1) : 0;
+      if (nhi >= p0 && nlo <= last) hi = std::max(hi, nhi);
+      const int nb = hi / 16 - lo0 / 16 + 1, ns = std::min(64, (nb + 7) / 8);
+      if (!fa_part_) fa_part_ = buf((size_t)8 * hp.n_head * 64 * (std::max({hp.head_dim, hp.hd_swa, hp.hd_full}) + 2) * 4);
+      int cp = L.cap, nn = nh, nk = nkv, pp = p0, MM = n, w = win, sg = ns, nl = nlo, nh2 = nhi;
+      set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM,
+               from(o_, (size_t)r0 * nh * hd * 4), w, nl, nh2, sg, fa_part_);
+      size_t gws[3] = {16, (size_t)(nh / gq), (size_t)n * ns}, lws[3] = {16, 1, 1};
+      run(L.swa ? "attn_swa" : "attn_global", k, 3, gws, lws);
+      cl_kernel kc2 = kernel("ops", fd, "attn_fa_gc");
+      set_args(kc2, 0, fa_part_, nn, pp, MM, from(o_, (size_t)r0 * nh * hd * 4), w, nl, nh2);
+      size_t g2[3] = {(size_t)hd, (size_t)nh, (size_t)n};
+      run(L.swa ? "attn_swa" : "attn_global", kc2, 3, g2, nullptr);
+      return;
+    }
+    const int fa_fs = fa_fs_env ? fa_fs_env : hd >= 512 ? 8 : hd >= 256 ? 4 : 2;  // (head 128: 2, 4 dims per lane)
+    if (fa_gh && n > 8 && hd >= 128 && hpg * (hd / fa_fs / 16) <= 64 && hd % (fa_fs * 16) == 0 &&
+        (hd / fa_fs / 16 == 4 || hd / fa_fs / 16 == 8 || hd / fa_fs / 16 == 16)) {
+      const int fa_gr = fa_gr_env ? fa_gr_env : std::clamp(64 / (hpg * (hd / fa_fs / 16)), 1, 4);
+      const int fa_kb = fa_kb_env ? fa_kb_env : hd < 512 && hpg * fa_gr <= 8 ? 2 : 1;
+      static const int fa_hl_env = getenv("ARC_FA_HL") ? atoi(getenv("ARC_FA_HL")) : 0;
+      const int fa_hl = fa_hl_env > 0 && fa_hl_env < hpg && hpg % fa_hl_env == 0 ? fa_hl_env : hpg;
+      static const int fa_qb_env = getenv("ARC_FA_QB") ? atoi(getenv("ARC_FA_QB")) : 1;
+      const int fa_qb = fa_kb == 1 && (fa_qb_env == 2 || fa_qb_env == 4) ? fa_qb_env : 1;
+      cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DFA_GH -DHD=" + std::to_string(hd) + " -DHPG=" +
+                                      std::to_string(hpg) + " -DFS=" + std::to_string(fa_fs) + " -DGR=" + std::to_string(fa_gr) +
+                                      (fa_hl < hpg ? " -DHL=" + std::to_string(fa_hl) : std::string()) +
+                                      " -DKB=" + std::to_string(fa_kb) + (fa_qb > 1 ? " -DFA_QB=" + std::to_string(fa_qb) : std::string()) + kdef,
+                           "attn_fa_gh");
       int cp = L.cap, nn = nh, nk = nkv, pp = p0, MM = n, w = win, nlo = L.swa ? nc_lo_ : -1, nhi = L.swa ? nc_hi_ : -1;
       set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM,
                from(o_, (size_t)r0 * nh * hd * 4), w, nlo, nhi);
-      size_t gws[3] = {16, (size_t)(nh / gq), (size_t)(n + R - 1) / R * R}, lws[3] = {16, 1, (size_t)R};
+      size_t gws[3] = {(size_t)16 * fa_fs, (size_t)nkv * (hpg / fa_hl), (size_t)(n + fa_gr - 1) / fa_gr},
+             lws[3] = {(size_t)16 * fa_fs, 1, 1};
       run(L.swa ? "attn_swa" : "attn_global", k, 3, gws, lws);
+      return;
+    }
+    const int gq = gq_div(hpg, fa_gq ? fa_gq : hd >= 512 ? 2 : 4);
+    const int R = n <= 8 || kf16_ ? 1 : fa_rows ? fa_rows : hd >= 512 ? 1 : 32;
+    cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DFA_G -DHD=" + std::to_string(hd) + " -DGQ=" +
+                                    std::to_string(gq) + (R > 1 ? " -DFA_ROWS=" + std::to_string(R) : std::string()) + kdef,
+                         "attn_fa_g");
+    int cp = L.cap, nn = nh, nk = nkv, pp = p0, MM = n, w = win, nlo = L.swa ? nc_lo_ : -1, nhi = L.swa ? nc_hi_ : -1;
+    set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM,
+             from(o_, (size_t)r0 * nh * hd * 4), w, nlo, nhi);
+    size_t gws[3] = {16, (size_t)(nh / gq), (size_t)(n + R - 1) / R * R}, lws[3] = {16, 1, (size_t)R};
+    run(L.swa ? "attn_swa" : "attn_global", k, 3, gws, lws);
+  }
+
+  // ---------------------------------------------------------------- Gemma 4 layers
+  void layer_gemma_attn(Layer& L, int T, int Mp) {
+    const int E = hp.n_embd, nh = hp.n_head, nkv = L.nkv, hd = L.hd;
+    const int ldq = (nh + 2 * nkv) * hd;
+    const int a_in = act32_for(false);
+    if (!attn_in_ready_) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
+    attn_in_ready_ = false;
+    const bool own_kv = L.kv_src < 0;
+    linear("gemm_q", L.wq, Mp, big_, ldq, 0, 0, a_in);
+    if (own_kv) {
+      linear("gemm_k", L.wk, Mp, big_, ldq, nh * hd, 0, a_in);
+      if (L.has_v) linear("gemm_v", L.wv, Mp, big_, ldq, (nh + nkv) * hd, 0, a_in);
+    }
+    const std::string kdef = kf16_ ? " -DK_F16" : "";  // (ARC_G4_KF16: f16 K rows, written and read in f16)
+    const std::string hdo = "-DHD=" + std::to_string(hd) + sb_opt(hd) + " -DRT_TABLE" + kdef;  // (the RoPE table always passed)
+    // RoPE, the K / V writes into the ring (or cache) and the q rows for the attention: rows r0 .. r0 + Tq of the pass
+    // at position p0 (a batched pass: per sequence, in its slot)
+    auto prep = [&](int r0, int Tq, int p0) {
+      // (the large register file: it spilled 8.8 KB per thread; E4B 8K prompt 676 -> 685 tok/s, decode 20.4 -> 20.7;
+      //  ARC_GPREP_GRF=128: the default file)
+      static const bool gprep_small = getenv("ARC_GPREP_GRF") && std::string(getenv("ARC_GPREP_GRF")) == "128";
+      cl_kernel k = kernel("ops", (gprep_small ? std::string() : std::string("-cl-intel-256-GRF-per-thread ")) + hdo,
+                           "attn_prep_g");
+      // (Gemma 4: no 1/sqrt(d))
+      float eps = hp.eps, base = L.swa ? hp.rope_base_swa : hp.rope_base, qscale = 1.0f;
+      int pp = p0, hv = L.has_v ? 1 : 0, uff = L.rope_ff ? 1 : 0, cap = L.cap, nn = nh, nk = nkv, ld = ldq,
+          TT = Tq;
+      cl_mem rt = base > 0.0f ? rope_table(L.swa ? 0 : 1, hd, base, L.rope_ff, Tq) : rope_tab_[0];
+      set_args(k, 0, from(big_, (size_t)r0 * ldq * 4), ld, nn, nk, hv, L.q_norm, L.k_norm, TT, pp, eps, base,
+               L.rope_ff ? L.rope_ff : L.q_norm, uff, qscale, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, rt);
+      int f16 = L.i8 ? 1 : 3;  // (the f32 query and the float K / V rows for attn_fa_g; 2: no int8 copy)
+      set_args(k, 22, f16, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc);
+      size_t gws[2] = {(size_t)(nh + (own_kv ? nkv : 0)) * 16, (size_t)Tq}, lws[2] = {16, 1};
+      run("attn_prep", k, 2, gws, lws);
     };
     if (!batch_.empty()) {  // a batched pass (T <= 8): each sequence's rows with its slot's caches and position
       for (const BatchSeq& q : batch_) {
         point_to(q.slot);
         pos = q.pos;
         prep(q.row, q.n, q.pos);  // (qi_ / o_ stay whole: the rows' offsets go to the kernels)
-        fa_g(q.row, q.n, q.pos);
+        gemma4_fa_run(L, q.row, q.n, q.pos, kdef);
         int& wh = slot_host_[q.slot].written_hi;
         wh = std::max(wh, q.pos + q.n);
       }
       pos = 0;
     } else {
       prep(0, T, pos);
-      fa_g(0, T, pos);
+      gemma4_fa_run(L, 0, T, pos, kdef);
     }
     if (batch_.empty() && pos + T > written_hi_) written_hi_ = pos + T;
     const int a_out = act32_for(true);

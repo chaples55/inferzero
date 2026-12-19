@@ -61,6 +61,13 @@
       if (!tabs_) tabs_ = buf(tabs.size() * 4, tabs.data());  // (once: a second build_kernels, H8 off, reuses it)
       return;
     }
+    if (hp.spark) {  // (Spark2.5: float attention kernels built on first use; no DeltaNet / int8-attention kernels)
+      k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
+      k_sp_gate_quant_ = kernel("ops", h8f_defs_, "spark_gate_quant");
+      auto tabs = build_iq_tables();
+      if (!tabs_) tabs_ = buf(tabs.size() * 4, tabs.data());
+      return;
+    }
     k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
     if (getenv("ARC_CT")) conv_ct_ = std::max(1, atoi(getenv("ARC_CT")));
     {
@@ -1104,11 +1111,14 @@
     if (hp.gemma && !opt.dflash.empty())
       throw std::runtime_error("--dflash: Gemma 4 does not take a DFlash2 drafter (its own drafter: --mtp with "
                                "--mtp-model, or the drafter next to the model)");
+    if (hp.spark && !opt.dflash.empty())
+      throw std::runtime_error("--dflash: Spark2.5 does not take a DFlash2 drafter");
     if (pp_last()) load_head();
     if (hp.hc && has_ple()) load_ple_table();
     if (hp.gemma) return load_weights_gemma4();
     if (hp.ds41) return load_weights_ds41();
     if (hp.inkling) return load_weights_inkling();
+    if (hp.spark) return load_weights_spark();
     layers_.resize(le - lb);
     for (int il = lb; il < le; ++il) {
       Layer& L = layers_[il - lb];

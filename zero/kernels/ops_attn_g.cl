@@ -48,13 +48,14 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
   float v[VPL];
   float ss = 0.0f;
   LOADF(v, src + VPL * lane, VPL)
+#define PRP (VPL < 8 ? VPL : 8)
+#ifndef NO_QKNORM
 #pragma unroll
   for (int i = 0; i < VPL; ++i) ss += v[i] * v[i];
   ss = sub_group_reduce_add(ss);
   float r = rsqrt(ss / HD + eps);
   __global const float* nw = isq ? qn : kn;
   // (norm weights, RoPE pairs and table in pieces of 8: whole-row copies spilled 4.6 KB per thread at HD 512)
-#define PRP (VPL < 8 ? VPL : 8)
 #pragma unroll
   for (int c0 = 0; c0 < VPL; c0 += PRP) {
     float nwv[PRP];
@@ -62,8 +63,56 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
 #pragma unroll
     for (int i = 0; i < PRP; ++i) v[c0 + i] *= r * nwv[i];
   }
-  // NEOX RoPE: element e pairs with e +- HD/2, which lives in lane l ^ 8
+#else
+  float r = 1.0f;
+  (void)qn;
+  (void)kn;
+#endif
+  // NEOX RoPE: full HD (element e pairs with e +- HD/2, lane ^ 8), or partial (-DROT_DIM < HD, e +- ROT_DIM/2)
   if (theta_base > 0.0f) {  // (uniform)
+#ifdef ROT_DIM
+#define HALF_ROT (ROT_DIM / 2)
+#define ROT_XOR (HALF_ROT / VPL)
+  const bool in_rot = (VPL * lane) < ROT_DIM;
+  __global const float* rtl =
+      (__global const float*)(rt + (size_t)m * HALF_ROT + (in_rot ? (VPL * lane) % HALF_ROT : 0));
+#pragma unroll
+  for (int c0 = 0; c0 < VPL; c0 += PRP) {
+    float pv[PRP], rtv[2 * PRP];
+#pragma unroll
+    for (int i = 0; i < PRP; ++i) pv[i] = intel_sub_group_shuffle_xor(v[c0 + i], ROT_XOR);
+    if (in_rot) {
+#ifdef RT_TABLE
+      LOADF(rtv, rtl + 2 * c0, 2 * PRP)
+#else
+      if (rt) { LOADF(rtv, rtl + 2 * c0, 2 * PRP) }
+#endif
+#pragma unroll
+      for (int i = 0; i < PRP; ++i) {
+        const int e = VPL * lane + c0 + i, fi = e % HALF_ROT;
+        float c, sn;
+#ifdef RT_TABLE
+        c = rtv[2 * i];
+        sn = rtv[2 * i + 1];
+        (void)fi;
+#else
+        if (rt) {
+          c = rtv[2 * i];
+          sn = rtv[2 * i + 1];
+        } else {
+          float theta = (float)pos * pow(theta_base, -2.0f * (float)fi / (float)ROT_DIM);
+          if (use_ff) theta /= ff[fi];
+          c = cos(theta);
+          sn = sin(theta);
+        }
+#endif
+        v[c0 + i] = e < HALF_ROT ? v[c0 + i] * c - pv[i] * sn : v[c0 + i] * c + pv[i] * sn;
+      }
+    }
+  }
+#undef HALF_ROT
+#undef ROT_XOR
+#else
   __global const float* rtl = (__global const float*)(rt + (size_t)m * (HD / 2) + (VPL * lane) % (HD / 2));
 #pragma unroll
   for (int c0 = 0; c0 < VPL; c0 += PRP) {
@@ -98,6 +147,7 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
       v[c0 + i] = e < HD / 2 ? v[c0 + i] * c - pv[i] * sn : v[c0 + i] * c + pv[i] * sn;
     }
   }
+#endif
   }
 #undef PRP
   float amax = 0.0f;
