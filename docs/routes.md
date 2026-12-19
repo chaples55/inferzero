@@ -13,6 +13,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `asr.cl` | `q3a_im2col` | Phase 3: encoders | stays Qwen3-ASR's own kernel | contributor with Qwen3-ASR | old default |
 | `asr.cl` | `q3a_pos` | Phase 3: encoders | stays Qwen3-ASR's own kernel | contributor with Qwen3-ASR | old default |
 | `attn_fx.cl` | `attn_fx` | Phase 2 (discrete) | attention on XMX, stays its own kernel | contributors, golden at depth | old default |
+| `attn_fx_x8.cl` | `attn_fx_x8` | Phase 2 (discrete) | 8-lane XMX flash attention (Xe-HPG / Alchemist), opt-in (`ARC_ATTN_FX=1`, stays its own kernel) | startup `attnfx_check()` vs `attn_q8` | both |
 | `attn_fx16.cl` | `attn_fx16` | Phase 2 (discrete) | attention on XMX, stays its own kernel | contributors, golden at depth | old default |
 | `attn_fxq.cl` | `attn_fxq` | Phase 2 (discrete) | `ARC_ATTN_PLAN=qfx=1` / `0`, the default on the B-series for Qwen4: the fast mode's sparse prompt attention on XMX, stays its own kernel | contributors, KL against f32; golden Qwen4 with it off | both |
 | `decode.cl` | `amax_probe` | Phase 2 | stays: the start check of the head's argmax (engine_compact.h amax_selfcheck); the argmax itself becomes the head GEMV's epilogue | golden, runz --sample-check | old default |

@@ -161,6 +161,7 @@ ARC_GEMV_ROWS	the generation GEMVs and the head	yes	docs	catalog + tuner
 ARC_GEMV_SMALL_WG	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GEMV_SPLITK	the generation GEMVs and the head	yes	kind	catalog + tuner
 ARC_GEMV_SPLITK_FORCE	the generation GEMVs and the head	yes	kind	catalog + tuner
+ARC_GEMV_V_DEEP	the generation GEMVs and the head	yes	none	decide: named nowhere
 ARC_GEMV_WAVE	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GEMV_WAVE_MT	the generation GEMVs and the head	yes	kind	catalog + tuner
 ARC_GEMV_WIDE	the generation GEMVs and the head	yes	kind	opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's wide rows), then the default where it wins

@@ -367,86 +367,125 @@ __kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* re
 #define XS_WAITB()
 #define XS_STAGE_END() barrier(CLK_LOCAL_MEM_FENCE)
 #endif
+// Helper macros for one stage's compute: split K=0..31 (lo0/lo1) and K=32..63 (hi0/hi1) so the first half's DPAS(W)
+// issues before loading the second half (cutting live B+A registers in half and overlapping SLM reads with XMX).
+// Compile-time buffer index BUF (0 or 1) from the 2x unrolled loop removes cur = ... & 1 toggling.
+#ifdef XS_BG
+#ifdef XW_GU
+// (column group c: the gate's output group sx * XW_NCO + c for c < XW_NCO, else the up's of c - XW_NCO, as
+//  the staged units' offsets)
+#define XS_RD_B(xb, c, off, ch_idx)                                                                            \
+  as_int8(intel_sub_group_block_read8(((c) < XW_NCO ? wpw : wpu) + (size_t)(ch_idx) * XS_BW +                  \
+                                      (sx * XW_NCO + (c) % XW_NCO) * 256 + (off)))
+#else
+#define XS_RD_B(xb, c, off, ch_idx) \
+  as_int8(intel_sub_group_block_read8(wpw + (size_t)(ch_idx) * XS_BW + (sx * XW_NC + (c)) * 256 + (off)))
+#endif
+#else
+#define XS_RD_B(xb, c, off, ch_idx) XS_RD((xb) + (c) * 256 + (off))
+#endif
+#ifdef XS_DPASW
+// -DXS_DPASW (2026-11-23, the A770 GEMM plan after oneDNN's kernel, step 3; ARC_GEMM_XW_DPASW): the split DPAS
+// (cl_intel_subgroup_split_matrix_multiply_accumulate, dpasw on a fused EU pair). Sub-groups 2k and 2k + 1 of the
+// work-group (the same sy, sx even and odd: the same tokens, other columns) each read half of the token operand
+// (a 256-B unit's rows 0-3 or 4-7, components 0-3 of DPAS's row operand) and the hardware exchanges the halves:
+// each still gets its full 8 x 8 sums, from half the local reads of A. Every call is reached by both sub-groups
+// (no branch on sx in the loop). The pairing is the driver's: checked at start against the plain form, bit for
+// bit. On a GPU without XMX (XW_EMU, the laptop's tests) the whole operand is read and the plain DPAS emulated
+#ifdef XW_EMU
+#define XS_ATYPE int8
+#define XS_RD_A(xa, t, off) XS_RD((xa) + (t) * 128 + (off))
+#define XS_SMAD(a, b, c) xw8_mad((a), (b), (c))
+#else
+#define XS_ATYPE int4
+#define XS_RD_A(xa, t, off) \
+  as_int4(intel_sub_group_block_read4((__local const uint*)((xa) + (t) * 128 + (off) + (sx & 1) * 32)))
+#define XS_SMAD(a, b, c) intel_sub_group_i8_i8_split_matrix_mad_k32((a), (b), (c))
+#endif
+#else
+#define XS_ATYPE int8
+#define XS_RD_A(xa, t, off) XS_RD((xa) + (t) * 128 + (off))
+#define XS_SMAD(a, b, c) xw8_mad((a), (b), (c))
+#endif
+#define XS_COMPUTE_BUF(BUF, CHBASE)                                                                     \
+  _Pragma("unroll") for (int j = 0; j < XS_CPS; ++j) {                                                  \
+    __local const uint* xa = xs[BUF][j] + sy * XW_TG * 128;                                             \
+    __local const uint* xb = xs[BUF][j] + XS_AW + sx * XW_NC * 256;                                     \
+    (void)xb;                                                                                           \
+    { /* K = 0..31 */                                                                                   \
+      int8 lo0[XW_NC], lo1[XW_NC];                                                                      \
+      _Pragma("unroll") for (int c = 0; c < XW_NC; ++c) {                                               \
+        lo0[c] = XS_RD_B(xb, c, 0, (CHBASE) + j);                                                       \
+        lo1[c] = XS_RD_B(xb, c, 64, (CHBASE) + j);                                                      \
+      }                                                                                                 \
+      _Pragma("unroll") for (int t = 0; t < XW_TG; ++t) {                                               \
+        const XS_ATYPE a0 = XS_RD_A(xa, t, 0);                                                          \
+        _Pragma("unroll") for (int c = 0; c < XW_NC; ++c) {                                             \
+          xacc[t][2 * c] = XS_SMAD(a0, lo0[c], xacc[t][2 * c]);                                         \
+          xacc[t][2 * c + 1] = XS_SMAD(a0, lo1[c], xacc[t][2 * c + 1]);                                 \
+        }                                                                                               \
+      }                                                                                                 \
+    }                                                                                                   \
+    { /* K = 32..63 */                                                                                  \
+      int8 hi0[XW_NC], hi1[XW_NC];                                                                      \
+      _Pragma("unroll") for (int c = 0; c < XW_NC; ++c) {                                               \
+        hi0[c] = XS_RD_B(xb, c, 128, (CHBASE) + j);                                                     \
+        hi1[c] = XS_RD_B(xb, c, 192, (CHBASE) + j);                                                     \
+      }                                                                                                 \
+      _Pragma("unroll") for (int t = 0; t < XW_TG; ++t) {                                               \
+        const XS_ATYPE a1 = XS_RD_A(xa, t, 64);                                                         \
+        _Pragma("unroll") for (int c = 0; c < XW_NC; ++c) {                                             \
+          xacc[t][2 * c] = XS_SMAD(a1, hi0[c], xacc[t][2 * c]);                                         \
+          xacc[t][2 * c + 1] = XS_SMAD(a1, hi1[c], xacc[t][2 * c + 1]);                                 \
+        }                                                                                               \
+      }                                                                                                 \
+    }                                                                                                   \
+  }
   if (ch0 < ch1) {  // (s_begin / s_end are the same for the whole work-group: its barriers stay uniform)
     XS_LOAD(ch0)
     XS_STORE(0)
     XS_STAGE_END();
   }
-  for (int ch = ch0; ch < ch1; ch += XS_CPS) {  // (a stage of XS_CPS chunks)
-    const int cur = ((ch - ch0) / XS_CPS) & 1;
-    const bool more = ch + XS_CPS < ch1;
+  int ch = ch0;
+  for (; ch + XS_CPS < ch1; ch += 2 * XS_CPS) {  // (2x unrolled: buffer 0 then buffer 1, no cur toggling)
 #ifndef XS_LATE
-    if (more) { XS_LOAD(ch + XS_CPS) }
+    XS_LOAD(ch + XS_CPS)
 #endif
-    XS_WAITB();  // (XS_SPLIT: this stage's stores, and the other buffer's reads, done)
-#pragma unroll
-    for (int j = 0; j < XS_CPS; ++j) {  // (the stage's chunks in order: the same sums as one chunk a stage)
-      __local const uint* xa = xs[cur][j] + sy * XW_TG * 128;
-      __local const uint* xb = xs[cur][j] + XS_AW + sx * XW_NC * 256;
-      int8 lo0[XW_NC], lo1[XW_NC], hi0[XW_NC], hi1[XW_NC];
-#pragma unroll
-      for (int c = 0; c < XW_NC; ++c) {
-#ifdef XS_BG
-#ifdef XW_GU
-        // (column group c: the gate's output group sx * XW_NCO + c for c < XW_NCO, else the up's of c - XW_NCO, as
-        //  the staged units' offsets)
-        __global const uint* gb = (c < XW_NCO ? wpw : wpu) + (size_t)(ch + j) * XS_BW + (sx * XW_NCO + c % XW_NCO) * 256;
-#else
-        __global const uint* gb = wpw + (size_t)(ch + j) * XS_BW + (sx * XW_NC + c) * 256;
-#endif
-        lo0[c] = as_int8(intel_sub_group_block_read8(gb)), lo1[c] = as_int8(intel_sub_group_block_read8(gb + 64));
-        hi0[c] = as_int8(intel_sub_group_block_read8(gb + 128)), hi1[c] = as_int8(intel_sub_group_block_read8(gb + 192));
-#else
-        lo0[c] = XS_RD(xb + c * 256), lo1[c] = XS_RD(xb + c * 256 + 64);
-        hi0[c] = XS_RD(xb + c * 256 + 128), hi1[c] = XS_RD(xb + c * 256 + 192);
-#endif
-      }
-#pragma unroll
-      for (int t = 0; t < XW_TG; ++t) {
-#ifdef XS_DPASW
-        // -DXS_DPASW (2026-11-23, the A770 GEMM plan after oneDNN's kernel, step 3; ARC_GEMM_XW_DPASW): the split DPAS
-        // (cl_intel_subgroup_split_matrix_multiply_accumulate, dpasw on a fused EU pair). Sub-groups 2k and 2k + 1 of the
-        // work-group (the same sy, sx even and odd: the same tokens, other columns) each read half of the token operand
-        // (a 256-B unit's rows 0-3 or 4-7, components 0-3 of DPAS's row operand) and the hardware exchanges the halves:
-        // each still gets its full 8 x 8 sums, from half the local reads of A. Every call is reached by both sub-groups
-        // (no branch on sx in the loop). The pairing is the driver's: checked at start against the plain form, bit for
-        // bit. On a GPU without XMX (XW_EMU, the laptop's tests) the whole operand is read and the plain DPAS emulated
-#ifdef XW_EMU
-        const int8 a0 = XS_RD(xa + t * 128), a1 = XS_RD(xa + t * 128 + 64);
-#define XS_SMAD(a, b, c) xw8_mad(a, b, c)
-#else
-        const int hh = (sx & 1) * 32;  // (the even sub-group rows 0-3: words 0..31 of a unit; the odd one rows 4-7)
-        const int4 a0 = as_int4(intel_sub_group_block_read4((__local const uint*)(xa + t * 128 + hh)));
-        const int4 a1 = as_int4(intel_sub_group_block_read4((__local const uint*)(xa + t * 128 + 64 + hh)));
-#define XS_SMAD(a, b, c) intel_sub_group_i8_i8_split_matrix_mad_k32((a), (b), (c))
-#endif
-#pragma unroll
-        for (int c = 0; c < XW_NC; ++c) {
-          xacc[t][2 * c] = XS_SMAD(a1, hi0[c], XS_SMAD(a0, lo0[c], xacc[t][2 * c]));
-          xacc[t][2 * c + 1] = XS_SMAD(a1, hi1[c], XS_SMAD(a0, lo1[c], xacc[t][2 * c + 1]));
-        }
-#undef XS_SMAD
-#else
-        const int8 a0 = XS_RD(xa + t * 128), a1 = XS_RD(xa + t * 128 + 64);
-#pragma unroll
-        for (int c = 0; c < XW_NC; ++c) {
-          xacc[t][2 * c] = xw8_mad(a1, hi0[c], xw8_mad(a0, lo0[c], xacc[t][2 * c]));
-          xacc[t][2 * c + 1] = xw8_mad(a1, hi1[c], xw8_mad(a0, lo1[c], xacc[t][2 * c + 1]));
-        }
-#endif
-      }
-    }
+    XS_WAITB();  // (XS_SPLIT: stage 0's stores, and buffer 1's prior reads, done)
+    XS_COMPUTE_BUF(0, ch)
 #ifdef XS_LATE
     // (-DXS_LATE, 2026-11-22: the next stage read after this one's DPAS, not before them, so its staging registers
     //  are not held through them: the 32 x 48 tile's sums take 192. The same words to the same places)
-    if (more) { XS_LOAD(ch + XS_CPS) }
+    XS_LOAD(ch + XS_CPS)
 #endif
-    if (more) { XS_STORE(cur ^ 1) }
+    XS_STORE(1)
+    XS_STAGE_END();
+
+    const bool more2 = ch + 2 * XS_CPS < ch1;
+#ifndef XS_LATE
+    if (more2) { XS_LOAD(ch + 2 * XS_CPS) }
+#endif
+    XS_WAITB();  // (XS_SPLIT: stage 1's stores, and buffer 0's prior reads, done)
+    XS_COMPUTE_BUF(1, ch + XS_CPS)
+#ifdef XS_LATE
+    if (more2) { XS_LOAD(ch + 2 * XS_CPS) }
+#endif
+    if (more2) { XS_STORE(0) }
+    XS_STAGE_END();
+  }
+  if (ch < ch1) {  // (peeled final odd stage: already loaded into buffer 0 and arrived)
+    XS_WAITB();
+    XS_COMPUTE_BUF(0, ch)
     XS_STAGE_END();
   }
 #ifdef XS_SPLIT
   if (ch0 < ch1) XS_WAITB();  // (the last arrive's wait: arrives and waits in pairs)
 #endif
+#undef XS_COMPUTE_BUF
+#undef XS_RD_B
+#undef XS_ATYPE
+#undef XS_RD_A
+#undef XS_SMAD
 #elif defined(XW_DB) && defined(XW_PACKA) && defined(XW_PACKW)
   // ---- -DXW_DB (ARC_GEMM_XW_DB, 2026-11-20, the A770 row's G3; the Alchemist default for 32-token tiles since 2026-11-21): the packed loop with its loads one step ahead. The
   //      next token group's A operands are read before this group's DPAS, and at a chunk's last group the next chunk's B

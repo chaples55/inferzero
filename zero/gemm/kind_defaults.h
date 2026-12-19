@@ -95,6 +95,8 @@ struct KindAttn {
 //  (ink_pp_tile, KL-checked): the same card, the prompt +11.1 % at 4K, +21.4 % at 16K. Tile 3 by hand since 2026-12-18:
 //  ink_attn_x8, timed by pp_kit iattn on skipzx-lab's A770 1.47x / 1.28x as fast as ink_attn_pt at 4K / 16K; the
 //  default after the card's A B B A)
+//  Alchemist 8-lane XMX flash attention (attn_fx_x8.cl): opt-in (ARC_ATTN_FX=1, checked by attnfx_check()).
+//  At HD=256 on A770 it measured 2.67x slower than DP4a attn_q8 (pp7269: 363.59 vs 135.96 ms, 0 spills).
 inline constexpr KindAttn kAttnXeHPG{false, false, 2, 2, 32, 2, false, 1, false, 0, 0, 0,
                                      0, 0, 512, 256, 8, 256, 16384, false, 0, false, 1, false, false, 8192, 3, 1};
 // (Xe-LP, an iGPU or DG1: Alchemist's values with attn_fa at 1 q head a sub-group and fz 16)

@@ -2141,27 +2141,73 @@ __kernel void decode_w8_vb(__global const uchar* raw, int N, int K, __global con
 #endif
 }
 
-// -DGV_DEEP=D (ARC_GV_DEEP=D, 2..16, 2026-12-07, opt-in; IQ3_XXS only, other types ignore it): gemv_v reads D blocks
-// ahead. vblock reads a lane's 32-block and decodes it at once, so a sub-group has one row's ~200 bytes in flight
-// while it waits. Here the loads (vb3x_ld: the block's 8 index bytes, its scale / signs word and the superblock's d)
-// go into a ring of D, in the order the rows are used (every row of a step, then the next step), and vb3x_dec decodes
-// ring[0] with vblock's IQ3_XXS expressions on the same bytes: bit-identical. 4 x D registers.
-#if defined(GV_DEEP) && QT == IQ3_XXS
+#if QT == Q6_K
+// Coalesced SIMD16 Q6_K decode for gemv_v / gemv_mt_v where lanes (lane & 8) + 0..7 share the same superblock p and
+// hold ib = lane & 7 (never use inside vblock(), which decode_w8_vb and decode_moe.cl call with per-lane rows/blocks):
+//   L (bytes 0..127, 32 uints): 4 uints/lane via vload4, shuffled across the 8-lane half (2x fewer loads)
+//   H (bytes 128..191, 16 uints): 2 uints/lane via vload2, shuffled across the 8-lane half (4x fewer loads)
+//   d (bytes 208..209, 1 ushort): loaded once per 8-lane half and broadcast via shuffle (8x fewer loads)
+inline void q6k_sg_dec(uint4 lq, uint2 hq, uint sd, int lane, uint* w, float* d, int* sc0, int* sc1) {
+  const int ib = lane & 7, half_base = lane & 8;
+  const int nn = ib >> 2, quarter = ib & 3;
+  const int srcL0 = half_base | (4 * nn) | (2 * (quarter & 1));
+  const int srcL1 = srcL0 | 1;
+  const int srcH0 = half_base | (4 * nn);
+  const int lsh = quarter >= 2 ? 4 : 0, hsh = 2 * quarter;
+  *d = f16(intel_sub_group_shuffle(sd >> 16, half_base));
+  *sc0 = (char)(sd & 0xFFu);
+  *sc1 = (char)((sd >> 8) & 0xFFu);
+  w[0] = sub32_bytes(((intel_sub_group_shuffle(lq.x, srcL0) >> lsh) & 0x0F0F0F0Fu) |
+                     (((intel_sub_group_shuffle(hq.x, srcH0) >> hsh) & 0x03030303u) << 4));
+  w[1] = sub32_bytes(((intel_sub_group_shuffle(lq.y, srcL0) >> lsh) & 0x0F0F0F0Fu) |
+                     (((intel_sub_group_shuffle(hq.y, srcH0) >> hsh) & 0x03030303u) << 4));
+  w[2] = sub32_bytes(((intel_sub_group_shuffle(lq.z, srcL0) >> lsh) & 0x0F0F0F0Fu) |
+                     (((intel_sub_group_shuffle(hq.x, srcH0 | 1) >> hsh) & 0x03030303u) << 4));
+  w[3] = sub32_bytes(((intel_sub_group_shuffle(lq.w, srcL0) >> lsh) & 0x0F0F0F0Fu) |
+                     (((intel_sub_group_shuffle(hq.y, srcH0 | 1) >> hsh) & 0x03030303u) << 4));
+  w[4] = sub32_bytes(((intel_sub_group_shuffle(lq.x, srcL1) >> lsh) & 0x0F0F0F0Fu) |
+                     (((intel_sub_group_shuffle(hq.x, srcH0 | 2) >> hsh) & 0x03030303u) << 4));
+  w[5] = sub32_bytes(((intel_sub_group_shuffle(lq.y, srcL1) >> lsh) & 0x0F0F0F0Fu) |
+                     (((intel_sub_group_shuffle(hq.y, srcH0 | 2) >> hsh) & 0x03030303u) << 4));
+  w[6] = sub32_bytes(((intel_sub_group_shuffle(lq.z, srcL1) >> lsh) & 0x0F0F0F0Fu) |
+                     (((intel_sub_group_shuffle(hq.x, srcH0 | 3) >> hsh) & 0x03030303u) << 4));
+  w[7] = sub32_bytes(((intel_sub_group_shuffle(lq.w, srcL1) >> lsh) & 0x0F0F0F0Fu) |
+                     (((intel_sub_group_shuffle(hq.y, srcH0 | 3) >> hsh) & 0x03030303u) << 4));
+}
+inline void vblock_q6k_sg(__global const uchar* p, int lane, uint* w, float* d, int* sc0, int* sc1) {
+  __global const uint* pu = (__global const uint*)p;
+  const int ib = lane & 7;
+  const uint4 lq = vload4(ib, pu);
+  const uint2 hq = vload2(ib, pu + 32);
+  const uint sw = *(__global const ushort*)(p + 192 + 2 * ib);
+  const uint d_raw = ib == 0 ? (uint)(*(__global const ushort*)(p + 208)) : 0u;
+  q6k_sg_dec(lq, hq, sw | (d_raw << 16), lane, w, d, sc0, sc1);
+}
+#endif
+
+// -DGV_DEEP=D (ARC_GV_DEEP=D for IQ3_XXS, ARC_GEMV_V_DEEP=D for Q6_K / IQ4_XS / Q4_0, 2..16): gemv_v reads D blocks
+// ahead in a register ring in the order the rows are used (every row of a step, then the next step), then decodes
+// ring[0] with the exact same expressions on the same bytes: bit-identical.
+#if defined(GV_DEEP) && (QT == IQ3_XXS || QT == Q6_K || QT == IQ4_XS || QT == Q4_0)
 #if GV_DEEP < 2 || GV_DEEP > 16 || defined(Q2F)
 #error "gemv_v: GV_DEEP must be 2 to 16, not with the two-pass form"
 #endif
 #define GV_RING GV_DEEP
-inline uint4 vb3x_ld(__global const uchar* p, int ib) {
+#if QT == IQ3_XXS
+typedef uint4 gv_raw_t;
+inline gv_raw_t gv_zero(void) { return (uint4)0; }
+inline gv_raw_t gv_ld(__global const uchar* p, int ib) {
   __global const uint* pu = (__global const uint*)p;
   const uint2 q = vload2(ib, pu);
   return (uint4)(q.x, q.y, pu[16 + ib], (uint)((__global const ushort*)p)[(BB - 2) / 2]);
 }
-inline void vb3x_dec(uint4 v, __local const uint* kt, uint* w, float* d, int* sc) {
+inline void gv_dec(gv_raw_t v, __local const uint* kt, int lane, uint* w, float* d, int* sc0, int* sc1) {
+  (void)lane;
   __local const uchar* ksg = (__local const uchar*)(kt + GRID_N);  // (KSG's table, as vblock's)
   (void)ksg;
   *d = f16(v.w) * 0.25f;
   const uint a = v.z;
-  *sc = 1 + 2 * (int)(a >> 28);
+  *sc0 = *sc1 = 1 + 2 * (int)(a >> 28);
   const uint qq[4] = {v.x & 0xFFFFu, v.x >> 16, v.y & 0xFFFFu, v.y >> 16};
 #pragma unroll
   for (int l = 0; l < 4; ++l) {
@@ -2176,6 +2222,66 @@ inline void vb3x_dec(uint4 v, __local const uint* kt, uint* w, float* d, int* sc
 #endif
   }
 }
+#elif QT == Q6_K
+typedef struct { uint4 lq; uint2 hq; uint sd; } gv_raw_t;
+inline gv_raw_t gv_zero(void) { gv_raw_t z; z.lq = (uint4)0; z.hq = (uint2)0; z.sd = 0u; return z; }
+inline gv_raw_t gv_ld(__global const uchar* p, int ib) {
+  __global const uint* pu = (__global const uint*)p;
+  gv_raw_t r;
+  r.lq = vload4(ib, pu);
+  r.hq = vload2(ib, pu + 32);
+  const uint sw = *(__global const ushort*)(p + 192 + 2 * ib);
+  const uint d_raw = ib == 0 ? (uint)(*(__global const ushort*)(p + 208)) : 0u;
+  r.sd = sw | (d_raw << 16);
+  return r;
+}
+inline void gv_dec(gv_raw_t r, __local const uint* kt, int lane, uint* w, float* d, int* sc0, int* sc1) {
+  (void)kt;
+  q6k_sg_dec(r.lq, r.hq, r.sd, lane, w, d, sc0, sc1);
+}
+#elif QT == IQ4_XS
+typedef struct { uint2 h; uint4 q; } gv_raw_t;
+inline gv_raw_t gv_zero(void) { gv_raw_t z; z.h = (uint2)0; z.q = (uint4)0; return z; }
+inline gv_raw_t gv_ld(__global const uchar* p, int ib) {
+  __global const uint* pu = (__global const uint*)p;
+  gv_raw_t r;
+  r.h = vload2(0, pu);
+  r.q = vload4(0, (__global const uint*)(p + 8 + 16 * ib));
+  return r;
+}
+inline void gv_dec(gv_raw_t r, __local const uint* kt, int lane, uint* w, float* d, int* sc0, int* sc1) {
+  const int ib = lane & 7;
+  *d = f16(r.h.x & 0xFFFFu);
+  *sc0 = *sc1 = (int)(((r.h.y >> (4 * ib)) & 0xFu) | (((r.h.x >> (16 + 2 * ib)) & 3u) << 4)) - 32;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const uint bk = k == 0 ? r.q.x : k == 1 ? r.q.y : k == 2 ? r.q.z : r.q.w;
+    w[k] = kt[bk & 15u] | kt[16 + ((bk >> 8) & 15u)] | kt[32 + ((bk >> 16) & 15u)] | kt[48 + ((bk >> 24) & 15u)];
+    w[4 + k] = kt[(bk >> 4) & 15u] | kt[16 + ((bk >> 12) & 15u)] | kt[32 + ((bk >> 20) & 15u)] | kt[48 + (bk >> 28)];
+  }
+}
+#elif QT == Q4_0
+typedef struct { uint4 q; uint d; } gv_raw_t;
+inline gv_raw_t gv_zero(void) { gv_raw_t z; z.q = (uint4)0; z.d = 0u; return z; }
+inline gv_raw_t gv_ld(__global const uchar* p, int ib) {
+  __global const uint* pu = (__global const uint*)p;
+  gv_raw_t r;
+  r.q = vload4(0, pu + 4 + 4 * ib);
+  r.d = (uint)((__global const ushort*)p)[ib];
+  return r;
+}
+inline void gv_dec(gv_raw_t r, __local const uint* kt, int lane, uint* w, float* d, int* sc0, int* sc1) {
+  (void)kt; (void)lane;
+  *d = f16(r.d);
+  *sc0 = *sc1 = 1;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const uint qk = k == 0 ? r.q.x : k == 1 ? r.q.y : k == 2 ? r.q.z : r.q.w;
+    w[k] = sub8_bytes(qk & 0x0F0F0F0Fu);
+    w[4 + k] = sub8_bytes((qk >> 4) & 0x0F0F0F0Fu);
+  }
+}
+#endif
 #endif
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -2206,14 +2312,14 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
 #endif
 #ifdef GV_RING
   // (the ring: the next GV_RING blocks in the order they are used; dl_r / dl_sp: the next one to read, GV_RING ahead)
-  uint4 ring[GV_RING];
+  gv_raw_t ring[GV_RING];
   int dl_r = 0, dl_sp = sk0;
 #pragma unroll
   for (int k = 0; k < GV_RING; ++k) {
-    ring[k] = (uint4)0;
+    ring[k] = gv_zero();
     if (dl_sp < nsb) {
       const int s2 = dl_sp + hs < nsb ? dl_sp + hs : dl_sp;
-      ring[k] = vb3x_ld(raw + ((size_t)min(r0 + dl_r, N - 1) * nsb + s2) * BBP, ib);
+      ring[k] = gv_ld(raw + ((size_t)min(r0 + dl_r, N - 1) * nsb + s2) * BBP, ib);
     }
     if (++dl_r == GROWS) { dl_r = 0; dl_sp += sks; }
   }
@@ -2241,17 +2347,21 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
       float d, dmin;
       int sc0, sc1, mn0, mn1;
 #ifdef GV_RING
-      const uint4 cur = ring[0];
+      const gv_raw_t cur = ring[0];
 #pragma unroll
       for (int k = 0; k + 1 < GV_RING; ++k) ring[k] = ring[k + 1];
       if (dl_sp < nsb) {
         const int s2 = dl_sp + hs < nsb ? dl_sp + hs : dl_sp;
-        ring[GV_RING - 1] = vb3x_ld(raw + ((size_t)min(r0 + dl_r, N - 1) * nsb + s2) * BBP, ib);
+        ring[GV_RING - 1] = gv_ld(raw + ((size_t)min(r0 + dl_r, N - 1) * nsb + s2) * BBP, ib);
       }
       if (++dl_r == GROWS) { dl_r = 0; dl_sp += sks; }
-      vb3x_dec(cur, kt, w, &d, &sc0);
-      sc1 = sc0, dmin = 0.0f, mn0 = mn1 = 0;
+      gv_dec(cur, kt, lane, w, &d, &sc0, &sc1);
+      dmin = 0.0f, mn0 = mn1 = 0;
       (void)s;
+#elif QT == Q6_K && defined(Q6K_SG_VBLOCK)
+      const int row = min(r0 + r, N - 1);
+      vblock_q6k_sg(raw + ((size_t)row * nsb + s) * BBP, lane, w, &d, &sc0, &sc1);
+      dmin = 0.0f, mn0 = mn1 = 0;
 #else
       const int row = min(r0 + r, N - 1);
       vblock(raw + ((size_t)row * nsb + s) * BBP, ib, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);
@@ -2384,9 +2494,13 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
     int s0r[GROWS], s1r[GROWS];
 #pragma unroll
     for (int r = 0; r < GROWS; ++r) {
+#if QT == Q6_K && defined(Q6K_SG_VBLOCK)
+      vblock_q6k_sg(rp[r] + (size_t)s * BBP, lane, w[r], &dr[r], &s0r[r], &s1r[r]);
+#else
       float dmin;
       int mn0, mn1;
       vblock(rp[r] + (size_t)s * BBP, ib, kt, w[r], &dr[r], &dmin, &s0r[r], &s1r[r], &mn0, &mn1);
+#endif
     }
 #pragma unroll
     for (int t = 0; t < TB; ++t) {

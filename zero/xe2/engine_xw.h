@@ -1023,8 +1023,11 @@
   XwTile xw_tile_for(int N, int K, int M = 0, int pack = 0) const {
     // (the big tile where it fits, xw_big_on; elsewhere the rule below, never 32 x 32 without local memory)
     if (M > 0 && xw_big_on() && (pack & 3) == 3) {
-      const XwBig& b = xw_big();  // (32 x 32, 4 x 4 unless the sweep's switches say otherwise)
+      const XwBig& b = xw_big();  // (32 x 32, 4 x 8 unless the sweep's switches say otherwise)
       if (N % (16 * b.nc * b.x) == 0 && M % (b.tm * b.y) == 0) return {b.tm, b.nc, b.x, b.y};
+      // (tail chunk: when M is a multiple of 128 but not 256, keep SLM+DPASW active with a 4 x 4 tile instead of
+      //  dropping to the plain non-SLM kernel; pack stays plain packed because xw_wgl_a/b check M % (b.tm * b.y))
+      if (N % (16 * b.nc * b.x) == 0 && b.tm == 32 && b.y == 8 && M % 128 == 0) return {32, b.nc, b.x, 4};
     }
     XwTile t{xw_tm(), xw_nc_for(N), xw_wgx()};
     if (xw_shape_on() && xw_tm() == 32) {

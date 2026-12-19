@@ -1307,8 +1307,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     for (int c0 = 0; c0 < n; c0 += step) {
       if (c0 > 0 && cancelled()) throw Cancelled();  // between chunks the state is complete
       const int T = std::min(step, n - c0);
-      // pad to a multiple of 128 tokens so GEMM work-groups always get 8 token tiles (rows beyond T are zero)
-      const int Mp = T >= 128 ? std::min((T + 127) / 128 * 128, max_chunk) : (T + 15) / 16 * 16;
+      // pad to a multiple of 128 tokens (256 when the 4x8 SLM tile is on and T >= 256, capped at max_chunk)
+      // so GEMM work-groups stay on the full SLM+DPASW+WGL tile (rows beyond T are zero)
+      const int align = T >= 256 && xw_ && xw_big_on() ? 256 : 128;
+      const int Mp = T >= 128 ? std::min((T + align - 1) / align * align, max_chunk) : (T + 15) / 16 * 16;
       if (by_layer) keep_block();
       ring_guard(T);  // (Gemma: a snapshot's rings' window copied before this chunk overwrites it)
       if (pp_emb()) embed(tokens + c0, T, Mp);
@@ -1377,6 +1379,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     auto chunk_T = [&](int c) { return std::min(max_chunk, n - c * max_chunk); };
     auto chunk_Mp = [&](int c) {
       const int T = chunk_T(c);
+      if (T >= 256 && xw_ && xw_big_on()) return std::min((T + 255) / 256 * 256, max_chunk);
       return T >= 128 ? std::min((T + 127) / 128 * 128, max_chunk) : (T + 15) / 16 * 16;
     };
     if (cancel) {
@@ -2167,8 +2170,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     //  cap in their epilogue, so both run without it and softcap_rows caps the sum)
     const bool cap = q2mm_ && !q2_off_ && &w == &lm_head_ && hp.softcap > 0.0f;
     q2_nocap_ = cap;
-    // (one token: the GEMV runs both passes over one read of the weights, -DQ2F; it says so in q2_fused_)
-    q2_fuse_ = q2mm_ && !q2_off_ && cur_T_ <= 4;  // (2-4 tokens: gemv_mt_v only, see matmul1)
+    // (1-8 tokens: the GEMV runs both passes over one read of the weights, -DQ2F; it says so in q2_fused_)
+    q2_fuse_ = q2mm_ && !q2_off_ && cur_T_ <= 8;  // (2-8 tokens: gemv_mt_v only, see matmul1)
     q2_fused_ = false;
     matmul1(name, w, Mp, C, ldc, c_off, acc, act32);
     q2_fuse_ = false;
