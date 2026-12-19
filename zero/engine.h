@@ -2145,6 +2145,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   bool q2_nocap_ = false;  // (the output head's two passes run without their softcap epilogue)
   cl_mem fa_part_ = nullptr;  // (attn_fa_g -DFA_SPLIT partials: 8 rows x heads x 64 splits x (head dim + 2) floats)
   cl_mem fa_cnt_ = nullptr;   // (attn_fa -DFA_FCOMB: the splits finished per row and head group, back to 0 after each)
+  cl_mem dec_cnt_ = nullptr;  // (attn_decode -DDEC_FCOMB: splits done per (kv head, head slice), reset to 0)
   bool q2_fuse_ = false, q2_fused_ = false;  // (matmul -> matmul1: run the fused two-pass GEMV; it ran)
   size_t q2_aq_ = 0, q2_sc_ = 0, q2_ab_ = 0;  // bytes
   std::string q2_defs_;
@@ -2715,21 +2716,33 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         //  thread at HPG 6, the 27B. With the window it takes 2 heads a sub-group there (1 where 2 does not divide
         //  hpg): 0 scratch, each head's sums as before. 2026-12-10)
         const int hs_d = !drafter && kv_v4w() && hs > 2 ? (hpg % 2 == 0 ? 2 : 1) : hs, nsp_d = hpg / hs_d;
-        cl_kernel kd = kernel("ops", opts(1, hs_d), "attn_decode");
+        static const bool dec_fcomb_env = getenv("ARC_DEC_FCOMB") && atoi(getenv("ARC_DEC_FCOMB")) != 0;
+        const bool fcomb = !drafter && dec_fcomb_env;
+        cl_kernel kd = kernel("ops", opts(1, hs_d) + (fcomb ? " -DDEC_FCOMB" : ""), "attn_decode");
+        if (fcomb && !dec_cnt_) {
+          std::vector<int> z((size_t)std::max(1, hp.n_head), 0);  // nkv * nsp_d <= hp.n_head
+          dec_cnt_ = buf(z.size() * sizeof(int), z.data());
+        }
         for (int t = r0; t < r0 + n; ++t) {
           const int p = pos0 + t, lo = win ? std::max(0, p - win + 1) : 0;
           int S, kstart, ns, pp = p, row = t, prow = 0;
           const int nsp = nsp_d;  // (the launch's sub-groups a kv head, for this form)
           pick_split(lo, p, nsp, dec_smax, dec_sg, S, kstart, ns);
           set_args(kd, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, pp, apart_, row, w, kstart, S);
+          if (fcomb) {
+            int nss = ns;
+            set_args(kd, 14, o_, dec_cnt_, nss);
+          }
           size_t gws[2] = {(size_t)ns * 16, (size_t)(nkv * nsp)}, lws[2] = {16, (size_t)nsp};
           launch_bytes(attn_bytes(nkv, hd, p - lo + 1, 1, nn, ns), attn_ops(nn, hd, p, 1, win));
           if (!drafter) v4w_arg(kd, L);
           run(name, kd, 2, gws, lws);
-          set_args(k_attn_comb_, 0, apart_, ns, nn, o_, row, hdd, prow);
-          size_t g1 = (size_t)nn * hd, l1 = 64;
-          launch_bytes(attn_comb_bytes(hd, nn, ns));
-          run("attn_combine", k_attn_comb_, 1, &g1, &l1);
+          if (!fcomb) {
+            set_args(k_attn_comb_, 0, apart_, ns, nn, o_, row, hdd, prow);
+            size_t g1 = (size_t)nn * hd, l1 = 64;
+            launch_bytes(attn_comb_bytes(hd, nn, ns));
+            run("attn_combine", k_attn_comb_, 1, &g1, &l1);
+          }
         }
       }
       r0 += n;

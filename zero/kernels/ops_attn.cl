@@ -1475,6 +1475,11 @@ __kernel void attn_decode(__global const char* qi, __global const float* qsc, __
 #ifdef QLIST
                           , __global const int* tl, int tls, int nsplit
 #endif
+#if defined(DEC_FCOMB) && !defined(QLIST)
+                          , __global float* fout, __global volatile int* fcnt, int nsplit
+#elif defined(DEC_FCOMB)
+                          , __global float* fout, __global volatile int* fcnt
+#endif
                           V4W_ARG) {
   const int lane = get_sub_group_local_id(), split = get_global_id(0) / SG;
   const int g = get_global_id(1) / NSP, h0 = g * HPG + (get_global_id(1) % NSP) * HS;
@@ -1564,6 +1569,20 @@ __kernel void attn_decode(__global const char* qi, __global const float* qsc, __
     PV_TILE(vt, sob, valid)
 #endif
   }
+#ifdef DEC_FCOMB
+  // (-DDEC_FCOMB, ARC_DEC_FCOMB=1: when nsplit == 1 write directly to fout (skip part + attn_combine, zero atomic);
+  //  when nsplit > 1 each split writes its partial, fences and increments fcnt[get_global_id(1)], and the last split
+  //  combines all nsplit splits with the exact same math/order as attn_combine and resets the counter to 0.)
+  if (nsplit == 1) {
+#pragma unroll
+    for (int r = 0; r < HS; ++r) {
+      const float L = sub_group_reduce_add(lp[r]);
+      __global float* orow = fout + ((size_t)qrow * nh + h0 + r) * HD + lane;
+#pragma unroll
+      for (int i = 0; i < DPL; ++i) orow[16 * i] = L > 0.0f ? o[r][i] / L : 0.0f;
+    }
+    return;
+  }
 #pragma unroll
   for (int r = 0; r < HS; ++r) {
     __global float* dst = part + ((size_t)split * nh + h0 + r) * (HD + 2);
@@ -1572,6 +1591,62 @@ __kernel void attn_decode(__global const char* qi, __global const float* qsc, __
 #pragma unroll
     for (int i = 0; i < DPL; ++i) dst[2 + 16 * i + lane] = o[r][i];
   }
+  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
+  sub_group_barrier(CLK_GLOBAL_MEM_FENCE);  // (all lanes' writes to part visible before lane 0 increments)
+  __global volatile int* cnt = fcnt + get_global_id(1);
+  int last = 0;
+  if (lane == 0) last = atomic_inc(cnt) == nsplit - 1;
+  if (!sub_group_broadcast(last, 0)) return;
+  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
+  const size_t stride = (size_t)nh * (HD + 2);
+  __global volatile const float* pv = (__global volatile const float*)part;
+  for (int r = 0; r < HS; ++r) {
+    const int h = h0 + r;
+    __global volatile const float* p = pv + (size_t)h * (HD + 2);
+    float M = -INFINITY;
+    for (int s = lane; s < nsplit; s += SG) M = fmax(M, p[s * stride]);
+    M = sub_group_reduce_max(M);
+    float L = 0.0f, acc[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) acc[i] = 0.0f;
+    for (int s0 = 0; s0 < nsplit; s0 += SG) {
+      const int s = s0 + lane;
+      const float m = s < nsplit ? p[s * stride] : -INFINITY;
+      const float w = m == -INFINITY ? 0.0f : exp2(m - M);
+      L = fma(s < nsplit ? p[s * stride + 1] : 0.0f, w, L);
+      const int n = min(SG, nsplit - s0);
+      __global volatile const float* q = p + s0 * stride + 2 + lane;
+      if (n == SG) {
+#pragma unroll
+        for (int j = 0; j < SG; ++j) {
+          const float wj = sub_group_broadcast(w, j);
+#pragma unroll
+          for (int i = 0; i < DPL; ++i) acc[i] = fma(q[j * stride + 16 * i], wj, acc[i]);
+        }
+      } else {
+        for (int j = 0; j < n; ++j) {
+          const float wj = sub_group_broadcast(w, j);
+#pragma unroll
+          for (int i = 0; i < DPL; ++i) acc[i] = fma(q[j * stride + 16 * i], wj, acc[i]);
+        }
+      }
+    }
+    const float Ls = sub_group_reduce_add(L);
+    __global float* orow = fout + ((size_t)qrow * nh + h) * HD + lane;
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) orow[16 * i] = Ls > 0.0f ? acc[i] / Ls : 0.0f;
+  }
+  if (lane == 0) *cnt = 0;
+#else
+#pragma unroll
+  for (int r = 0; r < HS; ++r) {
+    __global float* dst = part + ((size_t)split * nh + h0 + r) * (HD + 2);
+    const float L = sub_group_reduce_add(lp[r]);
+    if (lane == 0) { dst[0] = mx[r]; dst[1] = L; }
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) dst[2 + 16 * i + lane] = o[r][i];
+  }
+#endif
 }
 
 // Flash-decoding of up to TR query rows (single tokens, speculative verification) with the head dims split over the

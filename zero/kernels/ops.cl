@@ -192,7 +192,8 @@ __kernel void outch_add(__global float* C, int ldc, int c_off, __global const fl
 #if H8N_FORM == 2
 // (one packed word from 4 rotated values in local memory: rot_pack on the same floats)
 inline uint h8n_word_l(__local const float* p, float iv) {
-  float g4[4] = {p[0], p[1], p[2], p[3]};
+  const float4 v4 = vload4(0, p);
+  const float g4[4] = {v4.s0, v4.s1, v4.s2, v4.s3};
   return rot_pack(g4, iv);
 }
 #endif
@@ -209,16 +210,19 @@ inline void h8n_rotate(__local float* rowv, __local float* red, int K, int m, __
   {
     const int b0 = min(bk, nblk - 1) * HB;
 #pragma unroll
-    for (int rr = 0; rr < ROT_NV / 4; ++rr)
-#pragma unroll
-      for (int b = 0; b < 4; ++b) {
+    for (int rr = 0; rr < ROT_NV / 4; ++rr) {
 #if H8N_FORM == 2
-        const float x = mine ? rowv[b0 + 64 * rr + 4 * l + b] : 0.0f;
+      const float4 x4 = mine ? vload4(0, rowv + b0 + 64 * rr + 4 * l) : (float4)0.0f;
+      hv[4 * rr + 0] = rot_sign(x4.s0, 64 * rr + 4 * l + 0);
+      hv[4 * rr + 1] = rot_sign(x4.s1, 64 * rr + 4 * l + 1);
+      hv[4 * rr + 2] = rot_sign(x4.s2, 64 * rr + 4 * l + 2);
+      hv[4 * rr + 3] = rot_sign(x4.s3, 64 * rr + 4 * l + 3);
 #else
-        const float x = rowv[b0 + 64 * rr + 4 * l + b];
+#pragma unroll
+      for (int b = 0; b < 4; ++b)
+        hv[4 * rr + b] = rot_sign(rowv[b0 + 64 * rr + 4 * l + b], 64 * rr + 4 * l + b);
 #endif
-        hv[4 * rr + b] = rot_sign(x, 64 * rr + 4 * l + b);
-      }
+    }
   }
   rot_block(hv);
   float amax = sub_group_reduce_max(rot_amax(hv));
@@ -228,8 +232,7 @@ inline void h8n_rotate(__local float* rowv, __local float* red, int K, int m, __
     __local float* wb = rowv + bk * HB + 4 * l;
 #pragma unroll
     for (int rr = 0; rr < ROT_NV / 4; ++rr)
-#pragma unroll
-      for (int b = 0; b < 4; ++b) wb[64 * rr + b] = hv[4 * rr + b];
+      vstore4((float4)(hv[4 * rr + 0], hv[4 * rr + 1], hv[4 * rr + 2], hv[4 * rr + 3]), 0, wb + 64 * rr);
   }
 #endif
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -335,7 +338,8 @@ __kernel void rmsnorm_h8r(__global const float* x, int row_off, __global const f
       for (int i = 0; i < 16; ++i) hout[(size_t)m * K + base + i] = v[i];
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) rowv[base + i] = v[i];
+    for (int i = 0; i < 16; i += 4)
+      vstore4((float4)(v[i + 0], v[i + 1], v[i + 2], v[i + 3]), 0, rowv + base + i);
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 #if H8N_FORM != 0
@@ -1304,7 +1308,8 @@ __kernel void gated_norm_h8r(__global const float* o, __global const float* z, _
     }
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) rowv[base + i] = v[i];
+    for (int i = 0; i < 16; i += 4)
+      vstore4((float4)(v[i + 0], v[i + 1], v[i + 2], v[i + 3]), 0, rowv + base + i);
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   h8n_rotate(rowv, red, K, m, aqh, asch);
