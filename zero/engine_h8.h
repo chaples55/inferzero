@@ -527,16 +527,17 @@
   // (packed: a staged weight in gemm_xw8's packed order, ARC_GEMM_XW_PACK; resident weights stay in the plain one)
   // (packed: 0 the plain order, 1 gemm_xw8's packed order, G > 1 that in ARC_GEMM_XW_WGL's blocks of G groups where
   //  the one-pass decode makes it (h8r_decode -DXW_WGLB), else 1. Returns the order made: 0, 1 or G)
-  // Opt-in/budgeted per-GpuWeight packed H8R cache for Nanbeige4.3 looped layers (ARC_NB_LOOP_H8=0/1/2,
+  // Budgeted per-GpuWeight packed H8R cache for Nanbeige4.3 looped layers (ARC_NB_LOOP_H8=0/1/2,
   // ARC_NB_LOOP_H8_GB=N): avoids re-running h8r_decode twice per chunk across the 2 loops (and across chunks).
-  // Default 0 keeps peak VRAM minimal on shared GPUs; =1 caches up to ARC_NB_LOOP_H8_GB (or safe auto headroom capped
-  // at 3.0 GiB leaving 4.0 GiB + driver_slack()); =2 caches all physical layers uncapped.
+  // Unset auto-enables on discrete GPUs when >= 5.0 GiB + driver_slack() stays free after the cache (capped at
+  // 3.0 GiB); =0 forces off; =1 caches up to ARC_NB_LOOP_H8_GB (or headroom leaving 4.0 GiB + driver_slack(),
+  // capped at 3.0 GiB); =2 caches all physical layers uncapped.
   struct NbH8Entry { cl_mem wq = nullptr; int order = -1; size_t bytes = 0; };
   std::map<const GpuWeight*, NbH8Entry> nb_h8_cache_;
   size_t nb_h8_bytes_ = 0, nb_h8_budget_ = 0;
   bool nb_h8_budget_init_ = false, nb_h8_bypass_ = false;
   static int nb_loop_h8_mode() {
-    static const int m = getenv("ARC_NB_LOOP_H8") ? std::max(0, atoi(getenv("ARC_NB_LOOP_H8"))) : 0;
+    static const int m = getenv("ARC_NB_LOOP_H8") ? std::max(0, atoi(getenv("ARC_NB_LOOP_H8"))) : -1;
     return m;
   }
   bool nb_h8_fits(size_t bytes) {
@@ -545,19 +546,33 @@
     if (mode >= 2) return true;
     if (!nb_h8_budget_init_) {
       nb_h8_budget_init_ = true;
-      static const char* const gb_s = getenv("ARC_NB_LOOP_H8_GB");
-      if (gb_s) {
-        const double gb = std::max(0.0, atof(gb_s));
-        nb_h8_budget_ = (size_t)(gb * 1073741824.0);
+      const double dm = (double)device_mem();
+      const double used = (double)std::max<uint64_t>(gpu_bytes, zrt::D().device_bytes);
+      const double GiB = 1073741824.0;
+      if (mode < 0) {
+        if (!zrt::integrated() && dm > 0) {
+          const double keep = driver_slack() + 5.0 * GiB;
+          const double room = std::max(0.0, dm - used - keep);
+          if (room >= 0.5 * GiB) {
+            nb_h8_budget_ = (size_t)std::min(room, 3.0 * GiB);
+            LOG_INF("inferzero: ARC_NB_LOOP_H8 auto: loop H8R weight cache budget %.2f GiB "
+                    "(%.2f GiB free after cache)\n",
+                    nb_h8_budget_ / GiB, (dm - used - (double)nb_h8_budget_) / GiB);
+          }
+        }
       } else {
-        const double dm = (double)device_mem();
-        const double used = (double)std::max<uint64_t>(gpu_bytes, zrt::D().device_bytes);
-        const double slack = driver_slack() + 4.0 * 1073741824.0;
-        const double room = dm > 0 ? std::max(0.0, dm - used - slack) : 2.0 * 1073741824.0;
-        nb_h8_budget_ = (size_t)std::min(room, 3.0 * 1073741824.0);
+        static const char* const gb_s = getenv("ARC_NB_LOOP_H8_GB");
+        if (gb_s) {
+          const double gb = std::max(0.0, atof(gb_s));
+          nb_h8_budget_ = (size_t)(gb * GiB);
+        } else {
+          const double slack = driver_slack() + 4.0 * GiB;
+          const double room = dm > 0 ? std::max(0.0, dm - used - slack) : 2.0 * GiB;
+          nb_h8_budget_ = (size_t)std::min(room, 3.0 * GiB);
+        }
+        LOG_INF("inferzero: ARC_NB_LOOP_H8=1: loop H8R weight cache budget %.2f GiB\n",
+                nb_h8_budget_ / GiB);
       }
-      LOG_INF("inferzero: ARC_NB_LOOP_H8=1: loop H8R weight cache budget %.2f GiB\n",
-              nb_h8_budget_ / 1073741824.0);
     }
     return nb_h8_bytes_ + bytes <= nb_h8_budget_;
   }
@@ -578,7 +593,7 @@
       // (the block order only from the one-pass decode: h8r_weights rotates in place, within each group's region)
       const bool one = it != h8_col_.end() && h8_dec_ok(w);
       const int order = packed > 1 && !one ? 1 : packed;
-      if (hp.nanbeige && !nb_h8_bypass_ && nb_loop_h8_mode() > 0) {
+      if (hp.nanbeige && !nb_h8_bypass_ && nb_loop_h8_mode() != 0) {
         auto cit = nb_h8_cache_.find(&w);
         if (cit != nb_h8_cache_.end()) {
           if (cit->second.order != order) {

@@ -117,15 +117,16 @@
   std::vector<cl_mem> dfl_acc_;  // fc accumulators of the captured chunks
   cl_mem dfl_x_ = nullptr, dfl_h_ = nullptr, dfl_t_ = nullptr, dfl_dyn_ = nullptr, dfl_q_ = nullptr, dfl_k_ = nullptr,
          dfl_v_ = nullptr, dfl_qkv_ = nullptr, dfl_o_ = nullptr, dfl_gu_ = nullptr, dfl_hp_ = nullptr,
-         dfl_ck_ = nullptr, dfl_cv_ = nullptr, dfl_part_ = nullptr;
+         dfl_ck_ = nullptr, dfl_cv_ = nullptr, dfl_part_ = nullptr, dfl_fcnt_ = nullptr;
   // GPU candidate selector buffers (FP16 codebooks + top-K scratch + single-readback result [ids[16], p[16]])
   cl_mem dfl_pred_g_ = nullptr, dfl_succ_g_ = nullptr, dfl_ids_map_g_ = nullptr, dfl_cidx_ = nullptr,
-         dfl_cval_ = nullptr, dfl_rmx_ = nullptr, dfl_rz_ = nullptr, dfl_prev_ = nullptr, dfl_res_ = nullptr;
+         dfl_cval_ = nullptr, dfl_rmx_ = nullptr, dfl_rz_ = nullptr, dfl_res_ = nullptr;
   float* dfl_x_h_ = nullptr;  // double-buffered host-USM staging for async dfl_x_ uploads
   int dfl_x_half_ = 0;
   // cache kernel handles used every draft step
-  cl_kernel k_dfl_norm_rope_ = nullptr, k_dfl_attn_ = nullptr, k_dfl_attn_comb_ = nullptr,
-            k_dfl_topk_ = nullptr, k_dfl_select_ = nullptr, k_dfl_kv_store_ = nullptr;
+  cl_kernel k_dfl_conv_quant_ = nullptr, k_dfl_conv_add_ = nullptr, k_dfl_conv_add_norm_quant_ = nullptr,
+            k_dfl_norm_rope_ = nullptr, k_dfl_norm_rope_qk_ = nullptr, k_dfl_attn_ = nullptr,
+            k_dfl_topk_ = nullptr, k_dfl_select_all_ = nullptr, k_dfl_kv_store_ = nullptr;
   // the selector codebooks (bf16 from safetensors, or quantized rows from a GGUF drafter)
   plat::FileMap dfl_fm_;  // (the safetensors file mapped, src/platform.h)
   const uint8_t* dfl_base_ = nullptr;
@@ -622,7 +623,6 @@
     dfl_cval_ = buf((size_t)nd * 64 * 4);
     dfl_rmx_ = buf((size_t)nd * 4);
     dfl_rz_ = buf((size_t)nd * 4);
-    dfl_prev_ = buf(4);
     dfl_res_ = buf(2 * 16 * 4);
   }
   void dfl_buffers() {
@@ -640,6 +640,8 @@
     dfl_v_ = buf(R * dfl_nkv_ * 128 * 4);
     dfl_qkv_ = buf(R * (dfl_nh_ + 2 * dfl_nkv_) * 128 * 4);
     dfl_part_ = buf((size_t)dfl_B_ * dfl_nh_ * kDflMaxSplits * (128 + 2) * 4);
+    dfl_fcnt_ = buf((size_t)dfl_B_ * dfl_nh_ * 4);
+    fill(dfl_fcnt_, (size_t)dfl_B_ * dfl_nh_ * 4);
     dfl_gu_ = buf(R * 2 * dfl_F_ * 4);
     dfl_hp_ = buf(R * dfl_rank_ * 4);
     dfl_ck_ = buf((size_t)M * dfl_nkv_ * 128 * 4);
@@ -732,13 +734,33 @@
     }
     dfl_cap_lo_ = dfl_cap_end_ = 0;
   }
-  void dfl_conv(cl_mem x, cl_mem base, int half_, cl_mem out, int rows) {
-    cl_kernel k = kernel("ops", "", "dfl_conv");
+  void dfl_conv_quant(cl_mem x, cl_mem base, int half_, int rows) {
+    if (!k_dfl_conv_quant_) k_dfl_conv_quant_ = kernel("ops", "", "dfl_conv_quant");
+    cl_mem b = dfl_base_2side_ && half_ == 1 ? from(base, (size_t)dfl_K_ * hp.n_embd * 4) : base;
+    int ldd = 2 * dfl_K_ * (hp.n_embd / dfl_G_), h = half_, E = hp.n_embd, G = dfl_G_, K = dfl_K_, M = 16, a32 = 1;
+    set_args(k_dfl_conv_quant_, 0, x, dfl_dyn_, ldd, h, b, E, G, K, M, aq_, asc_, absum_, a32);
+    size_t gws[2] = {(size_t)16 * (E / 256), (size_t)rows}, lws[2] = {16, 1};
+    run("dfl", k_dfl_conv_quant_, 2, gws, lws);
+    h8_last_K_ = -1;
+  }
+  void dfl_conv_add(cl_mem x, cl_mem t, cl_mem base, int half_, int rows) {
+    if (!k_dfl_conv_add_) k_dfl_conv_add_ = kernel("ops", "", "dfl_conv_add");
     cl_mem b = dfl_base_2side_ && half_ == 1 ? from(base, (size_t)dfl_K_ * hp.n_embd * 4) : base;
     int ldd = 2 * dfl_K_ * (hp.n_embd / dfl_G_), h = half_, E = hp.n_embd, G = dfl_G_, K = dfl_K_;
-    set_args(k, 0, x, dfl_dyn_, ldd, h, b, E, G, K, out);
+    set_args(k_dfl_conv_add_, 0, x, t, dfl_dyn_, ldd, h, b, E, G, K);
     size_t gws[2] = {(size_t)E, (size_t)rows};
-    run("dfl", k, 2, gws, nullptr);
+    run("dfl", k_dfl_conv_add_, 2, gws, nullptr);
+  }
+  void dfl_conv_add_norm_quant(cl_mem x, cl_mem t, cl_mem base, int half_, cl_mem nw, int rows, cl_mem hout) {
+    if (!k_dfl_conv_add_norm_quant_) k_dfl_conv_add_norm_quant_ = kernel("ops", "", "dfl_conv_add_norm_quant");
+    cl_mem b = dfl_base_2side_ && half_ == 1 ? from(base, (size_t)dfl_K_ * hp.n_embd * 4) : base;
+    int ldd = 2 * dfl_K_ * (hp.n_embd / dfl_G_), h = half_, E = hp.n_embd, G = dfl_G_, K = dfl_K_, M = 16, a32 = 1;
+    float eps = dfl_eps_;
+    set_args(k_dfl_conv_add_norm_quant_, 0, x, t, dfl_dyn_, ldd, h, b, E, G, K, nw, M, eps, aq_, asc_, absum_,
+             hout, a32);
+    size_t gws[2] = {256, (size_t)rows}, lws[2] = {256, 1};
+    run("dfl", k_dfl_conv_add_norm_quant_, 2, gws, lws);
+    h8_last_K_ = -1;
   }
   void dfl_norm(cl_mem x, int r0, cl_mem w, int rows, cl_mem hout) {
     float eps = dfl_eps_;
@@ -800,9 +822,8 @@
       }
       ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), dfl_x_->ptr, dst, (size_t)B * E * 4, nullptr, 0, nullptr));
     }
-    if (!k_dfl_norm_rope_) k_dfl_norm_rope_ = kernel("ops", "", "dfl_norm_rope");
+    if (!k_dfl_norm_rope_qk_) k_dfl_norm_rope_qk_ = kernel("ops", "", "dfl_norm_rope_qk");
     if (!k_dfl_attn_) k_dfl_attn_ = kernel("ops", "", "dfl_attn");
-    if (!k_dfl_attn_comb_) k_dfl_attn_comb_ = kernel("ops", "", "dfl_attn_comb");
     float eps = dfl_eps_, ts = std::pow(dfl_theta_, -2.0f / 128);
     const int hpg = dfl_nh_ / dfl_nkv_;
     const int n_qblk = (B * hpg + 15) / 16;
@@ -814,12 +835,13 @@
       split_k = ((nk_max + want_ns - 1) / want_ns + 15) / 16 * 16;
       ns = std::max(1, (nk_max + split_k - 1) / split_k);
     }
-    for (auto& D : dfl_l_) {
+    const size_t nl = dfl_l_.size();
+    dfl_norm(dfl_x_, 0, dfl_l_[0].in_norm, B, dfl_h_);
+    for (size_t li = 0; li < nl; ++li) {
+      auto& D = dfl_l_[li];
       // attention, wrapped in the conv: prepare (input), finish (output) with the second half of its dynamic kernel
-      dfl_norm(dfl_x_, 0, D.in_norm, B, dfl_h_);
       linear("dfl", D.akp, 16, dfl_dyn_, ldd, 0, 0, true);
-      dfl_conv(dfl_h_, D.abase, 0, dfl_t_, B);
-      quant_rows(dfl_t_, E, 16, B, 1);
+      dfl_conv_quant(dfl_h_, D.abase, 0, B);
       cl_mem q_buf = dfl_q_, kb_buf = dfl_k_, vb_buf = dfl_v_;
       int ldq = QW, ldkv = KW;
       if (D.qkv.raw) {
@@ -834,13 +856,10 @@
         linear("dfl", D.v, 16, dfl_v_, KW, 0, 0, true);
       }
       {
-        int p0 = start;
-        set_args(k_dfl_norm_rope_, 0, q_buf, ldq, D.qn, eps, p0, ts);
-        size_t gws[2] = {(size_t)16 * dfl_nh_, (size_t)B}, lws[2] = {16, 1};
-        run("dfl", k_dfl_norm_rope_, 2, gws, lws);
-        set_args(k_dfl_norm_rope_, 0, kb_buf, ldkv, D.kn, eps, p0, ts);
-        size_t g2[2] = {(size_t)16 * dfl_nkv_, (size_t)B};
-        run("dfl", k_dfl_norm_rope_, 2, g2, lws);
+        int p0 = start, nh = dfl_nh_;
+        set_args(k_dfl_norm_rope_qk_, 0, q_buf, ldq, D.qn, kb_buf, ldkv, D.kn, nh, eps, p0, ts);
+        size_t gws[2] = {(size_t)16 * (dfl_nh_ + dfl_nkv_), (size_t)B}, lws[2] = {16, 1};
+        run("dfl", k_dfl_norm_rope_qk_, 2, gws, lws);
       }
       {
         int R = dfl_R_, st = start, rows = B, win = dfl_win_, nh = dfl_nh_, nkv = dfl_nkv_;
@@ -848,24 +867,21 @@
         if (win - 1 > R)  // (the context ring holds R positions: an older one would already be overwritten)
           throw std::runtime_error("dfl_attn: window " + std::to_string(win) + " is longer than the context ring (" + std::to_string(R) + ")");
         set_args(k_dfl_attn_, 0, q_buf, ldq, kb_buf, vb_buf, ldkv, D.rk, D.rv, R, st, rows, win, nh, nkv, dfl_o_,
-                 causal, dfl_part_, ns, split_k);
+                 causal, dfl_part_, dfl_fcnt_, ns, split_k);
         size_t gws[3] = {(size_t)256 * n_qblk, (size_t)dfl_nkv_, (size_t)ns}, lws[3] = {256, 1, 1};
         run("dfl", k_dfl_attn_, 3, gws, lws);
-        if (ns > 1) {
-          set_args(k_dfl_attn_comb_, 0, dfl_part_, ns, dfl_o_);
-          size_t gc[2] = {16, (size_t)B * dfl_nh_}, lc[2] = {16, 1};
-          run("dfl", k_dfl_attn_comb_, 2, gc, lc);
-        }
       }
-      quant_rows(dfl_o_, QW, 16, B, 1);
+      {
+        int KK = QW, MM = 16, TT = B, a32 = 1, fused = 1, gelu = 0;
+        set_args(k_swiglu_, 0, dfl_o_, KK, MM, TT, aq_, asc_, absum_, a32, fused, gelu);
+        run_rows_quant("dfl", QW, B, 16);
+        h8_last_K_ = -1;
+      }
       linear("dfl", D.o, 16, dfl_t_, E, 0, 0, true);
-      dfl_conv(dfl_t_, D.abase, 1, dfl_h_, B);
-      dfl_add(dfl_x_, dfl_h_, B);
+      dfl_conv_add_norm_quant(dfl_x_, dfl_t_, D.abase, 1, D.post_norm, B, dfl_h_);
       // MLP, wrapped the same way
-      dfl_norm(dfl_x_, 0, D.post_norm, B, dfl_h_);
       linear("dfl", D.mkp, 16, dfl_dyn_, ldd, 0, 0, true);
-      dfl_conv(dfl_h_, D.mbase, 0, dfl_t_, B);
-      quant_rows(dfl_t_, E, 16, B, 1);
+      dfl_conv_quant(dfl_h_, D.mbase, 0, B);
       if (D.gu.raw) {
         linear("dfl", D.gu, 16, dfl_gu_, 2 * F, 0, 0, true);
       } else {
@@ -878,8 +894,10 @@
         run_rows_quant("dfl", F, B, 16);
       }
       linear("dfl", D.down, 16, dfl_t_, E, 0, 0, true);
-      dfl_conv(dfl_t_, D.mbase, 1, dfl_h_, B);
-      dfl_add(dfl_x_, dfl_h_, B);
+      if (li + 1 < nl)
+        dfl_conv_add_norm_quant(dfl_x_, dfl_t_, D.mbase, 1, dfl_l_[li + 1].in_norm, B, dfl_h_);
+      else
+        dfl_conv_add(dfl_x_, dfl_t_, D.mbase, 1, B);
     }
     // the drafts' rows 1 .. nd: final norm, the target's (or reduced draft) head, the selector's projection
     const int nd = std::min(B - 1, kMaxDrafts);
@@ -898,21 +916,21 @@
     std::vector<int> out;
     if (!dfl_cpu && dfl_pred_g_ && dfl_succ_g_ && K > 0 && K <= 64 && rk <= 1024) {
       if (!k_dfl_topk_) k_dfl_topk_ = kernel("ops", "", "dfl_topk");
-      if (!k_dfl_select_) k_dfl_select_ = kernel("ops", "", "dfl_select");
+      if (!k_dfl_select_all_) k_dfl_select_all_ = kernel("ops", "", "dfl_select_all");
       {
         int dv = DV, kk = K;
         set_args(k_dfl_topk_, 0, logits_, dv, kk, dfl_cidx_, dfl_cval_, dfl_rmx_, dfl_rz_);
         size_t g = (size_t)n_run * 256, l = 256;
         run("dfl_topk", k_dfl_topk_, 1, &g, &l);
       }
-      const cl_mem id_map = use_dh && dfl_ids_map_g_ ? dfl_ids_map_g_ : dfl_prev_;
-      const int use_map = use_dh && dfl_ids_map_g_ ? 1 : 0;
-      for (int t = 0; t < n_run; ++t) {
-        int rr = t, kk = K, Rk = rk, p0 = tok, um = use_map;
-        set_args(k_dfl_select_, 0, dfl_cidx_, dfl_cval_, dfl_rmx_, dfl_rz_, rr, kk, dfl_pred_g_, dfl_succ_g_,
-                 dfl_hp_, Rk, p0, dfl_prev_, id_map, um, dfl_res_);
+      {
+        const cl_mem id_map = use_dh && dfl_ids_map_g_ ? dfl_ids_map_g_ : dfl_cidx_;
+        const int use_map = use_dh && dfl_ids_map_g_ ? 1 : 0;
+        int n_sel = n_run, kk = K, Rk = rk, p0 = tok, um = use_map;
+        set_args(k_dfl_select_all_, 0, dfl_cidx_, dfl_cval_, dfl_rmx_, dfl_rz_, n_sel, kk, dfl_pred_g_, dfl_succ_g_,
+                 dfl_hp_, Rk, p0, id_map, um, dfl_res_);
         size_t g = 64, l = 64;
-        run("dfl_select", k_dfl_select_, 1, &g, &l);
+        run("dfl_select", k_dfl_select_all_, 1, &g, &l);
       }
       int res_raw[32];
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, dfl_res_, CL_TRUE, 0, sizeof(res_raw), res_raw, 0, nullptr, nullptr));
@@ -1188,14 +1206,15 @@
   void load_draft_head(uint32_t type, const uint8_t* data, size_t nbytes, int full_vocab = 0) {
     if (tp_on()) return;  // (a split drafts from each shard's slice of the main head, mtp_draft_split)
     const bool for_dfl = !opt.dflash.empty() && !hp.gemma && !hp.inkling && !hp.ds41;
+    const bool has_mtp_cand = !hp.nanbeige && opt.mtp && opt.mtp_block && pp_last();
     const int want_dfl = for_dfl ? dfl_vocab_env() : 0;
-    const int want_mtp = opt.mtp ? mtp_vocab_env() : 0;
-    const int want = want_dfl > 0 ? want_dfl : want_mtp;
+    const int want_mtp = has_mtp_cand ? mtp_vocab_env() : 0;
+    const int want = (for_dfl && !has_mtp_cand) ? want_dfl : (want_dfl > 0 ? want_dfl : want_mtp);
     if (want <= 0) return;  // (the full head drafts)
     const int V = full_vocab > 0 ? full_vocab : lm_head_.N;
-    if ((!opt.mtp && !for_dfl) || hp.gemma || V <= 0 || draft_head_on()) return;
+    if ((!has_mtp_cand && !for_dfl) || hp.gemma || V <= 0 || draft_head_on()) return;
     const int N = std::min(V, (want + 63) / 64 * 64);  // (whole groups of 64 rows: the GEMV's row groups)
-    if (want_dfl > 0 && N >= V) return;  // (no reduction: keep using lm_head_ directly)
+    if (for_dfl && !has_mtp_cand && N >= V) return;  // (no reduction: keep using lm_head_ directly)
     std::vector<char> in(V, 0);
     std::vector<int> ids;
     auto take = [&](int id) {
