@@ -3,8 +3,9 @@
 //
 // 1. whisper_x8_gemm: Q8_0 (ACT32, per-32 f32 weight & activation scales) GEMM reusing gemm.cl's exact
 //    w.wq / w.wh / aq / asc layouts (0 extra VRAM), tiled with A double-buffered in SLM and B read directly
-//    from L1/L2. Supports both 1-pass (accumulate=0) and 2-pass residual (accumulate=1) modes, with optional
-//    split DPAS (-DWX_DPASW, cl_intel_subgroup_split_matrix_multiply_accumulate).
+//    from L1/L2 via coalesced 8-word block reads (4 sends/chunk vs 32), vectorized wh/asc block_read4 loads,
+//    optional split DPAS (-DWX_DPASW) and split work-group barrier (-DWX_SPLIT), rgroup L2 swizzling, and
+//    2x-unrolled superblock loop with compile-time SLM buffer indices.
 //    Integer dot products are exact and the per-32 float scale accumulation order matches gemm.cl line 665
 //    (hi 32-block first, then lo 32-block, in (s, j) order): bit-for-bit identical to DP4a gemm.cl.
 //    Requires M % 32 == 0, N % (16 * WX_SGX) == 0, K % 256 == 0, ldc % 4 == 0, c_off % 4 == 0.
@@ -15,6 +16,15 @@
 //    in 16-key spans using even/odd key pairing so P.V needs zero shuffles. All sums and online softmax
 //    stay in f32; Q, K, V, P are f16 (matching vit_x.cl).
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+#ifdef WX_SPLIT
+#pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
+#define WX_BAR_ARRIVE() intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE)
+#define WX_BAR_WAIT() intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE)
+#else
+#define WX_BAR_ARRIVE() barrier(CLK_LOCAL_MEM_FENCE)
+#define WX_BAR_WAIT()
+#endif
 
 #define WX_SG 8
 #define WX_LS 16
@@ -86,73 +96,116 @@ inline void wx_store_a_chunk(__local uint* dst_buf, int j, int sx, const uint2* 
   }
 }
 
-// Compute one 32-element half-chunk (h=1: elements 32..63, h=0: elements 0..31) for all 32 rows x 16 cols.
-// Calling h=1 first and then h=0 matches gemm.cl line 665's exact FMA nesting order:
+// Accumulate one 32-element half-chunk (h=1: elements 32..63, h=0: elements 0..31) for all 32 rows x 16 cols.
+// Processes row tiles in pairs (t=0..1, then t=2..3) to overlap independent DPAS(W) instructions and SLM reads.
+// Exact FMA nesting order matches gemm.cl line 665 when called with h=1 first, then h=0:
 //   res[m] = fma(av_lo * dlo, (float)acc_lo, fma(av_hi * dhi, (float)acc_hi, res[m]))
-inline void wx_gemm_half(__global const uint* wqp, __global const uint* whp, __global const float* asc,
-                         __local const uint* sa_buf, int M, int m0, int s, int j, int h, int sx,
-                         float res0[WX_TM], float res1[WX_TM]) {
-  __global const uint* dp = wqp + (s * 4 + j) * 256 + h * 128;
-  __global const uint* hp = whp + s * 128 + (2 * j + h) * 16;
+#define WX_ACC_TILE(t, r0, r1, a_sc, d0, d1, res0, res1)        \
+  do {                                                          \
+    const int o_ = (t) * 8;                                     \
+    const float a0_ = intel_sub_group_shuffle((a_sc), 0);       \
+    const float a1_ = intel_sub_group_shuffle((a_sc), 1);       \
+    const float a2_ = intel_sub_group_shuffle((a_sc), 2);       \
+    const float a3_ = intel_sub_group_shuffle((a_sc), 3);       \
+    const float a4_ = intel_sub_group_shuffle((a_sc), 4);       \
+    const float a5_ = intel_sub_group_shuffle((a_sc), 5);       \
+    const float a6_ = intel_sub_group_shuffle((a_sc), 6);       \
+    const float a7_ = intel_sub_group_shuffle((a_sc), 7);       \
+    res0[o_ + 0] = fma(a0_ * (d0), (float)(r0).s0, res0[o_ + 0]); \
+    res0[o_ + 1] = fma(a1_ * (d0), (float)(r0).s1, res0[o_ + 1]); \
+    res0[o_ + 2] = fma(a2_ * (d0), (float)(r0).s2, res0[o_ + 2]); \
+    res0[o_ + 3] = fma(a3_ * (d0), (float)(r0).s3, res0[o_ + 3]); \
+    res0[o_ + 4] = fma(a4_ * (d0), (float)(r0).s4, res0[o_ + 4]); \
+    res0[o_ + 5] = fma(a5_ * (d0), (float)(r0).s5, res0[o_ + 5]); \
+    res0[o_ + 6] = fma(a6_ * (d0), (float)(r0).s6, res0[o_ + 6]); \
+    res0[o_ + 7] = fma(a7_ * (d0), (float)(r0).s7, res0[o_ + 7]); \
+    res1[o_ + 0] = fma(a0_ * (d1), (float)(r1).s0, res1[o_ + 0]); \
+    res1[o_ + 1] = fma(a1_ * (d1), (float)(r1).s1, res1[o_ + 1]); \
+    res1[o_ + 2] = fma(a2_ * (d1), (float)(r1).s2, res1[o_ + 2]); \
+    res1[o_ + 3] = fma(a3_ * (d1), (float)(r1).s3, res1[o_ + 3]); \
+    res1[o_ + 4] = fma(a4_ * (d1), (float)(r1).s4, res1[o_ + 4]); \
+    res1[o_ + 5] = fma(a5_ * (d1), (float)(r1).s5, res1[o_ + 5]); \
+    res1[o_ + 6] = fma(a6_ * (d1), (float)(r1).s6, res1[o_ + 6]); \
+    res1[o_ + 7] = fma(a7_ * (d1), (float)(r1).s7, res1[o_ + 7]); \
+  } while (0)
 
-  // Load 8-column halves c=0 (cols 0..7) and c=1 (cols 8..15) of this 16-column group directly from L1/L2.
-  const int8 b0 = (int8)(
-      as_int(intel_sub_group_block_read(dp + 0 * WX_LS)), as_int(intel_sub_group_block_read(dp + 1 * WX_LS)),
-      as_int(intel_sub_group_block_read(dp + 2 * WX_LS)), as_int(intel_sub_group_block_read(dp + 3 * WX_LS)),
-      as_int(intel_sub_group_block_read(dp + 4 * WX_LS)), as_int(intel_sub_group_block_read(dp + 5 * WX_LS)),
-      as_int(intel_sub_group_block_read(dp + 6 * WX_LS)), as_int(intel_sub_group_block_read(dp + 7 * WX_LS)));
-  const int8 b1 = (int8)(
-      as_int(intel_sub_group_block_read(dp + WX_SG + 0 * WX_LS)),
-      as_int(intel_sub_group_block_read(dp + WX_SG + 1 * WX_LS)),
-      as_int(intel_sub_group_block_read(dp + WX_SG + 2 * WX_LS)),
-      as_int(intel_sub_group_block_read(dp + WX_SG + 3 * WX_LS)),
-      as_int(intel_sub_group_block_read(dp + WX_SG + 4 * WX_LS)),
-      as_int(intel_sub_group_block_read(dp + WX_SG + 5 * WX_LS)),
-      as_int(intel_sub_group_block_read(dp + WX_SG + 6 * WX_LS)),
-      as_int(intel_sub_group_block_read(dp + WX_SG + 7 * WX_LS)));
-
-  const float d0 = as_float(intel_sub_group_block_read(hp));
-  const float d1 = as_float(intel_sub_group_block_read(hp + WX_SG));
-
-  __local const uint* sa_half = sa_buf + (j * 2 + h) * 256;
-  __global const float* asc_row = asc + ((size_t)s * 8 + 2 * j + h) * M + m0;
-
-#pragma unroll
-  for (int t = 0; t < WX_NT; ++t) {
-    const WX_A_T a = WX_SLM_RD_A(sa_half + t * 64, sx);
-    const float av = as_float(intel_sub_group_block_read((__global const uint*)(asc_row + t * 8)));
-    const int8 r0 = WX_MAD_I8(a, b0, (int8)(0));
-    const int8 r1 = WX_MAD_I8(a, b1, (int8)(0));
-    const int o = t * 8;
-    const float a0 = intel_sub_group_shuffle(av, 0);
-    const float a1 = intel_sub_group_shuffle(av, 1);
-    const float a2 = intel_sub_group_shuffle(av, 2);
-    const float a3 = intel_sub_group_shuffle(av, 3);
-    const float a4 = intel_sub_group_shuffle(av, 4);
-    const float a5 = intel_sub_group_shuffle(av, 5);
-    const float a6 = intel_sub_group_shuffle(av, 6);
-    const float a7 = intel_sub_group_shuffle(av, 7);
-    res0[o + 0] = fma(a0 * d0, (float)r0.s0, res0[o + 0]);
-    res0[o + 1] = fma(a1 * d0, (float)r0.s1, res0[o + 1]);
-    res0[o + 2] = fma(a2 * d0, (float)r0.s2, res0[o + 2]);
-    res0[o + 3] = fma(a3 * d0, (float)r0.s3, res0[o + 3]);
-    res0[o + 4] = fma(a4 * d0, (float)r0.s4, res0[o + 4]);
-    res0[o + 5] = fma(a5 * d0, (float)r0.s5, res0[o + 5]);
-    res0[o + 6] = fma(a6 * d0, (float)r0.s6, res0[o + 6]);
-    res0[o + 7] = fma(a7 * d0, (float)r0.s7, res0[o + 7]);
-    res1[o + 0] = fma(a0 * d1, (float)r1.s0, res1[o + 0]);
-    res1[o + 1] = fma(a1 * d1, (float)r1.s1, res1[o + 1]);
-    res1[o + 2] = fma(a2 * d1, (float)r1.s2, res1[o + 2]);
-    res1[o + 3] = fma(a3 * d1, (float)r1.s3, res1[o + 3]);
-    res1[o + 4] = fma(a4 * d1, (float)r1.s4, res1[o + 4]);
-    res1[o + 5] = fma(a5 * d1, (float)r1.s5, res1[o + 5]);
-    res1[o + 6] = fma(a6 * d1, (float)r1.s6, res1[o + 6]);
-    res1[o + 7] = fma(a7 * d1, (float)r1.s7, res1[o + 7]);
-  }
+// Compute one 32-element half-chunk in two 2-tile DPAS(W) bursts.
+inline void wx_gemm_half_compute(const int8 b0, const int8 b1, const float d0, const float d1,
+                                 const float4 av4, __local const uint* sa_half, int sx,
+                                 float res0[WX_TM], float res1[WX_TM]) {
+  // Batch 2 row-tiles at a time: issues 4 independent DPAS(W) instructions back-to-back while
+  // keeping peak live r registers bounded (32 GRFs for 2 pairs).
+  const WX_A_T a0 = WX_SLM_RD_A(sa_half + 0 * 64, sx);
+  const WX_A_T a1 = WX_SLM_RD_A(sa_half + 1 * 64, sx);
+  const int8 r0a = WX_MAD_I8(a0, b0, (int8)(0));
+  const int8 r1a = WX_MAD_I8(a0, b1, (int8)(0));
+  const int8 r0b = WX_MAD_I8(a1, b0, (int8)(0));
+  const int8 r1b = WX_MAD_I8(a1, b1, (int8)(0));
+  const WX_A_T a2 = WX_SLM_RD_A(sa_half + 2 * 64, sx);
+  const WX_A_T a3 = WX_SLM_RD_A(sa_half + 3 * 64, sx);
+  WX_ACC_TILE(0, r0a, r1a, av4.s0, d0, d1, res0, res1);
+  WX_ACC_TILE(1, r0b, r1b, av4.s1, d0, d1, res0, res1);
+  const int8 r0c = WX_MAD_I8(a2, b0, (int8)(0));
+  const int8 r1c = WX_MAD_I8(a2, b1, (int8)(0));
+  const int8 r0d = WX_MAD_I8(a3, b0, (int8)(0));
+  const int8 r1d = WX_MAD_I8(a3, b1, (int8)(0));
+  WX_ACC_TILE(2, r0c, r1c, av4.s2, d0, d1, res0, res1);
+  WX_ACC_TILE(3, r0d, r1d, av4.s3, d0, d1, res0, res1);
 }
+
+// Compute one full 64-element chunk j of superblock s using 4 coalesced 8-word B block reads
+// (8x fewer sends than 32x 1-word reads), 1 wh block_read4 (4x fewer), and 2 asc block_read4s (4x fewer).
+// Overlaps global loads for the lo half (h=0) with the hi half (h=1) computation.
+inline void wx_gemm_chunk(__global const uint* wqp, __global const uint* whp, __global const float* asc,
+                          __local const uint* sa_buf, int M, int m0, int s, int j, int sx,
+                          float res0[WX_TM], float res1[WX_TM]) {
+  __global const uint* dp = wqp + (s * 4 + j) * 256;
+  __global const uint* hp = whp + s * 128 + j * 32;
+
+  // Issue hi half (h=1: words 8..15) B reads + chunk weight scales + hi activation scales first.
+  const uint8 q2 = intel_sub_group_block_read8(dp + 128);
+  const uint8 q3 = intel_sub_group_block_read8(dp + 192);
+  const float4 d4 = as_float4(intel_sub_group_block_read4(hp));
+  const size_t asc_base = ((size_t)s * 8 + 2 * j) * M + m0;
+  const float4 av_hi = as_float4(intel_sub_group_block_read4((__global const uint*)(asc + asc_base + M)));
+
+  // Issue lo half (h=0: words 0..7) B reads + lo activation scales ahead so latency hides behind h=1.
+  const uint8 q0 = intel_sub_group_block_read8(dp);
+  const uint8 q1 = intel_sub_group_block_read8(dp + 64);
+  const float4 av_lo = as_float4(intel_sub_group_block_read4((__global const uint*)(asc + asc_base)));
+
+  // De-interleave Q8_0's 16-col layout: even components = cols 0..7 (lane l), odd = cols 8..15 (lane 8+l).
+  const int8 hi0 = as_int8((uint8)(q2.s0, q2.s2, q2.s4, q2.s6, q3.s0, q3.s2, q3.s4, q3.s6));
+  const int8 hi1 = as_int8((uint8)(q2.s1, q2.s3, q2.s5, q2.s7, q3.s1, q3.s3, q3.s5, q3.s7));
+  // hi half (elements 32..63) first, then lo half (0..31): matches gemm.cl line 665.
+  wx_gemm_half_compute(hi0, hi1, d4.s2, d4.s3, av_hi, sa_buf + (j * 2 + 1) * 256, sx, res0, res1);
+
+  const int8 lo0 = as_int8((uint8)(q0.s0, q0.s2, q0.s4, q0.s6, q1.s0, q1.s2, q1.s4, q1.s6));
+  const int8 lo1 = as_int8((uint8)(q0.s1, q0.s3, q0.s5, q0.s7, q1.s1, q1.s3, q1.s5, q1.s7));
+  wx_gemm_half_compute(lo0, lo1, d4.s0, d4.s1, av_lo, sa_buf + (j * 2 + 0) * 256, sx, res0, res1);
+}
+
+// Compute all 4 chunks of superblock s while pipelining superblock s+1's A loads into nxt_buf.
+// pref_var holds s+1 chunk 0 (prefetched before WX_BAR_WAIT so global latency overlaps barrier sync).
+#define WX_RUN_SB_PIPE(s_idx, cur_buf, nxt_buf, pref_var)                                              \
+  do {                                                                                                 \
+    wx_gemm_chunk(wqp, whp, asc, slm_a[cur_buf], M, m0, (s_idx), 0, sx, res0, res1);                   \
+    wx_store_a_chunk(slm_a[nxt_buf], 0, sx, (pref_var));                                               \
+    _Pragma("unroll") for (int j = 1; j < 4; ++j) {                                                    \
+      wx_load_a_chunk(aq_m0, K, (s_idx) + 1, j, sx, (pref_var));                                       \
+      wx_gemm_chunk(wqp, whp, asc, slm_a[cur_buf], M, m0, (s_idx), j, sx, res0, res1);                 \
+      wx_store_a_chunk(slm_a[nxt_buf], j, sx, (pref_var));                                             \
+    }                                                                                                  \
+  } while (0)
+#define WX_RUN_SB_TAIL(s_idx, cur_buf)                                                                 \
+  do {                                                                                                 \
+    _Pragma("unroll") for (int j = 0; j < 4; ++j)                                                      \
+      wx_gemm_chunk(wqp, whp, asc, slm_a[cur_buf], M, m0, (s_idx), j, sx, res0, res1);                 \
+  } while (0)
 
 // Grid: ((N / 16) * 8, M / 32), Local: (WX_SGX * 8, 1).
 // Each work-group computes 32 rows x (16 * WX_SGX) cols; each sub-group owns 16 cols (2 halves) x 32 rows.
+// Internal rgroup=4 swizzle groups 4 M-tiles per N-block so concurrent WGs share B weights in L1/L2.
 __attribute__((intel_reqd_sub_group_size(WX_SG)))
 __kernel void whisper_x8_gemm(__global const uint* restrict wq, __global const uint* restrict wh,
                               __global const char* restrict aq, __global const float* restrict asc,
@@ -160,8 +213,14 @@ __kernel void whisper_x8_gemm(__global const uint* restrict wq, __global const u
                               int accumulate, int s_begin, int s_end) {
   (void)N;
   const int sx = (int)get_sub_group_id();
-  const int m0 = (int)get_group_id(1) * WX_TM;
-  const int g = (int)get_group_id(0) * WX_SGX + sx;
+  const int nb = (int)get_num_groups(0), mt = (int)get_num_groups(1);
+  const int w = (int)get_group_id(1) * nb + (int)get_group_id(0);
+  const int rg = 4;
+  const int grp = w / (rg * nb), rem = w % (rg * nb);
+  const int rin = min(rg, mt - grp * rg);
+  const int cb = rem / rin, row = grp * rg + rem % rin;
+  const int m0 = row * WX_TM;
+  const int g = cb * WX_SGX + sx;
   const int nsb = K / 256;
 
   __global const uint* wqp = wq + (size_t)g * nsb * (4 * 16 * WX_LS);
@@ -186,20 +245,29 @@ __kernel void whisper_x8_gemm(__global const uint* restrict wq, __global const u
       wx_load_a_chunk(aq_m0, K, s_begin, j, sx, pref);
       wx_store_a_chunk(slm_a[0], j, sx, pref);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    WX_BAR_ARRIVE();
 
-    for (int s = s_begin; s < s_end; ++s) {
-      const int cur = (s - s_begin) & 1;
-      const bool has_next = (s + 1) < s_end;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        if (has_next) wx_load_a_chunk(aq_m0, K, s + 1, j, sx, pref);
-        // hi half (elements 32..63) first, then lo half (0..31): matches gemm.cl line 665.
-        wx_gemm_half(wqp, whp, asc, slm_a[cur], M, m0, s, j, 1, sx, res0, res1);
-        wx_gemm_half(wqp, whp, asc, slm_a[cur], M, m0, s, j, 0, sx, res0, res1);
-        if (has_next) wx_store_a_chunk(slm_a[cur ^ 1], j, sx, pref);
+    int s = s_begin;
+    // 2x unrolled main loop with compile-time buffer indices (0 then 1) and split-barrier overlap.
+    for (; s + 1 < s_end; s += 2) {
+      wx_load_a_chunk(aq_m0, K, s + 1, 0, sx, pref);
+      WX_BAR_WAIT();
+      WX_RUN_SB_PIPE(s, 0, 1, pref);
+      WX_BAR_ARRIVE();
+
+      const bool has_s2 = (s + 2) < s_end;
+      if (has_s2) wx_load_a_chunk(aq_m0, K, s + 2, 0, sx, pref);
+      WX_BAR_WAIT();
+      if (has_s2) {
+        WX_RUN_SB_PIPE(s + 1, 1, 0, pref);
+        WX_BAR_ARRIVE();
+      } else {
+        WX_RUN_SB_TAIL(s + 1, 1);
       }
-      if (has_next) barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (s < s_end) {
+      WX_BAR_WAIT();
+      WX_RUN_SB_TAIL(s, 0);
     }
   }
 
@@ -219,6 +287,10 @@ __kernel void whisper_x8_gemm(__global const uint* restrict wq, __global const u
     intel_sub_group_block_write(cp1, as_uint(v1));
   }
 }
+
+#undef WX_ACC_TILE
+#undef WX_RUN_SB_PIPE
+#undef WX_RUN_SB_TAIL
 
 // ============================================================================
 // 2. 8-lane FP16 XMX Whisper encoder self-attention (HD=64, 64 query rows/WG)

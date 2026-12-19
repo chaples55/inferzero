@@ -206,7 +206,10 @@ class WhisperEngine : public whisper::Backend {
     //  context, a few low-confidence ones; whisper.h checks those on the whole window)
     const int A = short_context && !npu_ ? std::clamp(std::max((frames + 1) / 2 + 25, 500), 16, hp_.n_audio_ctx)
                                          : hp_.n_audio_ctx;
-    const int Ap = (A + 15) / 16 * 16, T = std::min(W, 2 * A), Tp = (T + 15) / 16 * 16;
+    const int pad_ap = (wh_x8_gemm_ok_ && (Ap_ % 32 == 0)) ? 32 : 16;
+    const int pad_tp = (wh_x8_gemm_ok_ && (T1p_ % 32 == 0)) ? 32 : 16;
+    const int Ap = (A + pad_ap - 1) / pad_ap * pad_ap;
+    const int T = std::min(W, 2 * A), Tp = (T + pad_tp - 1) / pad_tp * pad_tp;
     part_ = part;
     part_a_ = A;
     if (npu_) {  // the encoder on the NPU; its output here for the cross-attention keys / values
@@ -269,8 +272,9 @@ class WhisperEngine : public whisper::Backend {
         cl_kernel k = wk("wh_qkv_split");
         int d = D, mp = Ap;
         set_args(k, 0, qkv_, L.qkv_b, d, mp, q16_, k16_, v16_);
-        size_t g[2] = {(size_t)D, (size_t)Ap};
-        run("qkv_split", k, 2, g, nullptr);
+        size_t g[2] = {(size_t)(D / 4), (size_t)Ap}, lw[2] = {16, 4};
+        const bool align_lw = (D % 64 == 0) && (Ap % 4 == 0);
+        run("qkv_split", k, 2, g, align_lw ? lw : nullptr);
       }
       if (wh_x8_attn_ok_) {
         int n = A, mp = Ap, nh = hp_.n_head;
@@ -401,7 +405,7 @@ class WhisperEngine : public whisper::Backend {
   int part_a_ = 0;
   ClRt cl_;
   std::string gemm_src_, wh_src_, wh_x8_src_;
-  bool wh_x8_gemm_ok_ = false, wh_x8_dpasw_ = false, wh_x8_attn_ok_ = false;
+  bool wh_x8_gemm_ok_ = false, wh_x8_dpasw_ = false, wh_x8_split_ = false, wh_x8_attn_ok_ = false;
   bool wh_x8_sgx_tried_[3] = {false, false, false};  // (sgx = 8, 4, 2)
   cl_kernel wh_x8_gemm_k_[3] = {nullptr, nullptr, nullptr};
   cl_kernel wh_x8_attn_k_ = nullptr;
@@ -512,9 +516,10 @@ class WhisperEngine : public whisper::Backend {
     ss << f.rdbuf();
     return ss.str();
   }
-  // Verify whisper_x8_gemm (sgx in {8, 4, 2}) against DP4a gemm.cl on a small synthetic shape
-  // covering both pass 0 (accumulate=0) and pass 1 (accumulate=1, two-pass residual).
-  bool check_x8_gemm(bool dpasw, int sgx, double& worst_rel, std::string& err) {
+  // Verify whisper_x8_gemm (sgx in {8, 4, 2}) against DP4a gemm.cl on a synthetic shape
+  // exercising 2x unrolled superblock loop, odd peeled tail (nsb=3), rgroup=4 swizzle (MT=6),
+  // and both pass 0 (accumulate=0) and pass 1 (accumulate=1, two-pass residual).
+  bool check_x8_gemm(bool dpasw, bool split, int sgx, double& worst_rel, std::string& err) {
     zrt::LaunchReal real_;
     struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
     cl_.soft_fail = true;
@@ -535,12 +540,12 @@ class WhisperEngine : public whisper::Backend {
     err.clear();
     try {
       const std::string defs = std::string("-cl-intel-256-GRF-per-thread -DWX_SGX=") + std::to_string(sgx) +
-                               (dpasw ? " -DWX_DPASW" : "");
+                               (dpasw ? " -DWX_DPASW" : "") + (split ? " -DWX_SPLIT" : "");
       cl_kernel xk = get("whisper_x8", defs, "whisper_x8_gemm");
       cl_kernel rk = get("gemm", "-cl-intel-256-GRF-per-thread -DQTYPE=8 -DACT32", "gemm");
       cl_kernel qk = get("ops", "", "swiglu_quant");
 
-      const int M = 64, N = 128, K = 512, nsb = K / 256;
+      const int M = 192, N = 128, K = 768, nsb = K / 256;
       uint32_t seed = 0x51A7u ^ (uint32_t)(sgx * 97 + (dpasw ? 13 : 0));
       const auto rnd = [&]() {
         seed = seed * 1664525u + 1013904223u;
@@ -727,20 +732,24 @@ class WhisperEngine : public whisper::Backend {
       double worst = 0.0;
       std::string err;
       const bool try_dpasw = (mode != 2);
-      if (try_dpasw && check_x8_gemm(true, 8, worst, err)) {
-        wh_x8_gemm_ok_ = true;
-        wh_x8_dpasw_ = true;
-        wh_x8_sgx_tried_[0] = true;
+      if (try_dpasw && check_x8_gemm(true, true, 8, worst, err)) {
+        wh_x8_gemm_ok_ = true; wh_x8_dpasw_ = true; wh_x8_split_ = true; wh_x8_sgx_tried_[0] = true;
+        zlog::eprintf("inferzero: Whisper XMX GEMM (whisper_x8, DPASW, split-bar, SGX=8) passed self-test"
+                      " (max rel diff %.2e)\n", worst);
+      } else if (try_dpasw && check_x8_gemm(true, false, 8, worst, err)) {
+        wh_x8_gemm_ok_ = true; wh_x8_dpasw_ = true; wh_x8_split_ = false; wh_x8_sgx_tried_[0] = true;
         zlog::eprintf("inferzero: Whisper XMX GEMM (whisper_x8, DPASW, SGX=8) passed self-test"
                       " (max rel diff %.2e)\n", worst);
       } else {
         if (try_dpasw)
           zlog::eprintf("inferzero: Whisper XMX GEMM DPASW unavailable (%s), trying plain DPAS\n",
                         err.empty() ? ("diff " + std::to_string(worst)).c_str() : err.c_str());
-        if (check_x8_gemm(false, 8, worst, err)) {
-          wh_x8_gemm_ok_ = true;
-          wh_x8_dpasw_ = false;
-          wh_x8_sgx_tried_[0] = true;
+        if (check_x8_gemm(false, true, 8, worst, err)) {
+          wh_x8_gemm_ok_ = true; wh_x8_dpasw_ = false; wh_x8_split_ = true; wh_x8_sgx_tried_[0] = true;
+          zlog::eprintf("inferzero: Whisper XMX GEMM (whisper_x8, DPAS, split-bar, SGX=8) passed self-test"
+                        " (max rel diff %.2e)\n", worst);
+        } else if (check_x8_gemm(false, false, 8, worst, err)) {
+          wh_x8_gemm_ok_ = true; wh_x8_dpasw_ = false; wh_x8_split_ = false; wh_x8_sgx_tried_[0] = true;
           zlog::eprintf("inferzero: Whisper XMX GEMM (whisper_x8, DPAS, SGX=8) passed self-test"
                         " (max rel diff %.2e)\n", worst);
         } else {
@@ -828,7 +837,7 @@ class WhisperEngine : public whisper::Backend {
         wh_x8_sgx_tried_[sgx_idx] = true;
         double worst = 0.0;
         std::string err;
-        if (!check_x8_gemm(wh_x8_dpasw_, sgx, worst, err))
+        if (!check_x8_gemm(wh_x8_dpasw_, wh_x8_split_, sgx, worst, err))
           zlog::eprintf("inferzero: Whisper XMX GEMM SGX=%d self-test failed (%s), using DP4a for N=%d\n", sgx,
                         err.empty() ? ("diff " + std::to_string(worst)).c_str() : err.c_str(), w.N);
       }
@@ -898,7 +907,8 @@ class WhisperEngine : public whisper::Backend {
     int wr = y ? 1 : 0, d = D, MM = Mp, mv = valid, a32 = 1;
     cl_mem yy = y ? y : x, bb = rb ? rb : g;
     set_args(k, 0, x, yy, bb, wr, d, MM, mv, g, b, aq_, asc_, absum_, a32);
-    size_t gw[2] = {256, (size_t)Mp}, lw[2] = {256, 1};
+    const size_t lx = (D <= 2048) ? 128 : 256;
+    size_t gw[2] = {lx, (size_t)Mp}, lw[2] = {lx, 1};
     run("ln_quant", k, 2, gw, lw);
   }
   // gelu(ff + b) of the FFN's rows quantized for fc2 (ops.cl wh_gelu_quant)
@@ -906,7 +916,9 @@ class WhisperEngine : public whisper::Backend {
     cl_kernel k = get("ops", two_ ? q2defs_ : std::string(), "wh_gelu_quant");
     int f = F, MM = Mp, mv = valid, a32 = 1;
     set_args(k, 0, ff, f, b, MM, mv, aq_, asc_, absum_, a32);
-    size_t gw[2] = {256, (size_t)Mp}, lw[2] = {256, 1};
+    const size_t nsb = (size_t)(F / 256);
+    const size_t lx = (nsb % 4 == 0) ? 64 : 16;
+    size_t gw[2] = {nsb * 16, (size_t)Mp}, lw[2] = {lx, 1};
     run("gelu_quant", k, 2, gw, lw);
   }
   void layernorm(cl_mem x, int D, int valid, cl_mem g, cl_mem b, cl_mem out, int Mp) {
@@ -1001,13 +1013,16 @@ class WhisperEngine : public whisper::Backend {
         cl_kernel k = get("whisper", "-DRB=" + std::to_string(rb), "wh_cross_part");
         int d = D, nn = n, a = A, ap = Ap_, s = S;
         cl_mem sv = save_ ? save_ : att_;
-        set_args(k, 0, y_, d, nn, part_ ? W.ck16b : W.ck16, part_ ? W.cv16b : W.cv16, a, ap, s, pm_, pl_, po_, hm, sv);
+        set_args(k, 0, y_, d, nn, part_ ? W.ck16b : W.ck16, part_ ? W.cv16b : W.cv16,
+                 a, ap, s, pm_, pl_, po_, hm, sv, att_);
         size_t g[3] = {(size_t)256 * hp_.n_head, (size_t)S, (size_t)(n + rb - 1) / rb}, lw[3] = {256, 1, 1};
         run("cross_attn", k, 3, g, lw);
-        cl_kernel kc = wk("wh_cross_comb");
-        set_args(kc, 0, d, nn, s, pm_, pl_, po_, att_);
-        size_t g2[2] = {(size_t)64 * hp_.n_head, (size_t)n}, lw2[2] = {64, 1};
-        run("cross_comb", kc, 2, g2, lw2);
+        if (S > 1) {
+          cl_kernel kc = wk("wh_cross_comb");
+          set_args(kc, 0, d, nn, s, pm_, pl_, po_, att_);
+          size_t g2[2] = {(size_t)64 * hp_.n_head, (size_t)n}, lw2[2] = {64, 1};
+          run("cross_comb", kc, 2, g2, lw2);
+        }
       }
       quant(att_, D, Mp, n);
       gemm(W.cout, Mp, y_, D, n);

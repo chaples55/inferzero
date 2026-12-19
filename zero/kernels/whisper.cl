@@ -58,44 +58,43 @@ __kernel void wh_bias_res(__global float* x, __global const float* y, int N, __g
 __kernel void wh_layernorm(__global const float* x, int D, int M_valid, __global const half* g, __global const half* b,
                            __global float* out) {
   const int m = get_group_id(1), l = get_local_id(0);
-  __local float red[256];
   __global const float* r = x + (size_t)m * D;
   __global float* o = out + (size_t)m * D;
   if (m >= M_valid) {
     for (int i = l; i < D; i += 256) o[i] = 0.0f;
     return;
   }
+  const int d4 = D >> 2;
   float s = 0.0f;
-  for (int i = l; i < D; i += 256) s += r[i];
-  red[l] = s;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (int k = 128; k > 0; k >>= 1) {
-    if (l < k) red[l] += red[l + k];
-    barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = l; i < d4; i += 256) {
+    const float4 v = vload4(i, r);
+    s += v.s0 + v.s1 + v.s2 + v.s3;
   }
-  const float mu = red[0] / D;
-  barrier(CLK_LOCAL_MEM_FENCE);
+  const float mu = work_group_reduce_add(s) / (float)D;
   float q = 0.0f;
-  for (int i = l; i < D; i += 256) { const float d = r[i] - mu; q += d * d; }
-  red[l] = q;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (int k = 128; k > 0; k >>= 1) {
-    if (l < k) red[l] += red[l + k];
-    barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = l; i < d4; i += 256) {
+    const float4 d = vload4(i, r) - mu;
+    q += dot(d, d);
   }
-  const float inv = rsqrt(red[0] / D + 1e-5f);
-  for (int i = l; i < D; i += 256) o[i] = (r[i] - mu) * inv * vload_half(i, g) + vload_half(i, b);
+  const float inv = rsqrt(work_group_reduce_add(q) / (float)D + 1e-5f);
+  for (int i = l; i < d4; i += 256) {
+    const float4 v = (vload4(i, r) - mu) * inv * vload_half4(i, g) + vload_half4(i, b);
+    vstore4(v, i, o);
+  }
 }
 
 // the encoder attention's inputs: qkv[m][3D] + bias -> q (scaled by 1 / sqrt(64)), k, v as f16 [nh][Mp][64], the
-// layout vit_attn_rows reads. grid (D, Mp).
+// layout vit_attn_rows reads. grid (D / 4, Mp), local (16, 4) (16 threads = 1 full 64-dim head, coalesced).
 __kernel void wh_qkv_split(__global const float* qkv, __global const half* b, int D, int Mp, __global half* q,
                            __global half* k, __global half* v) {
-  const int c = get_global_id(0), m = get_global_id(1), h = c / 64, d = c % 64;
+  const int c4 = get_global_id(0), c = c4 * 4, m = get_global_id(1), h = c / 64, d = c % 64;
   const size_t src = (size_t)m * 3 * D + c, dst = ((size_t)h * Mp + m) * 64 + d;
-  vstore_half((qkv[src] + vload_half(c, b)) * 0.125f, dst, q);
-  vstore_half(qkv[src + D] + vload_half(D + c, b), dst, k);
-  vstore_half(qkv[src + 2 * D] + vload_half(2 * D + c, b), dst, v);
+  const float4 qv = (vload4(0, qkv + src) + vload_half4(0, b + c)) * 0.125f;
+  const float4 kv = vload4(0, qkv + src + D) + vload_half4(0, b + D + c);
+  const float4 vv = vload4(0, qkv + src + 2 * D) + vload_half4(0, b + 2 * D + c);
+  vstore_half4(qv, 0, q + dst);
+  vstore_half4(kv, 0, k + dst);
+  vstore_half4(vv, 0, v + dst);
 }
 
 // ---- the decoder: rows r (one token each) of sequences seq[r] at positions pos[r]
@@ -122,7 +121,7 @@ __kernel void wh_self_attn(__global const float* qkv, __global const half* b, in
                            __global const int* pos, int L, int ctx, int l, __global const float* kc,
                            __global const float* vc, __global float* out) {
   const int h = get_group_id(0), r = get_group_id(1), t = get_local_id(0);
-  __local float qv[64], sc[448], red[64];
+  __local float qv[64], sc[448];
   qv[t] = (qkv[(size_t)r * 3 * D + h * 64 + t] + vload_half(h * 64 + t, b)) * 0.125f;
   barrier(CLK_LOCAL_MEM_FENCE);
   const int nk = pos[r] + 1;
@@ -131,27 +130,20 @@ __kernel void wh_self_attn(__global const float* qkv, __global const half* b, in
   for (int j = t; j < nk; j += 64) {
     __global const float* kj = kc + base + (size_t)j * D;
     float s = 0.0f;
-    for (int d = 0; d < 64; ++d) s += qv[d] * kj[d];
+#pragma unroll
+    for (int d4 = 0; d4 < 16; ++d4) {
+      const float4 kv = vload4(d4, kj);
+      const float4 q4 = (float4)(qv[4 * d4], qv[4 * d4 + 1], qv[4 * d4 + 2], qv[4 * d4 + 3]);
+      s += dot(q4, kv);
+    }
     sc[j] = s;
     mx = fmax(mx, s);
   }
-  red[t] = mx;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (int k = 32; k > 0; k >>= 1) {
-    if (t < k) red[t] = fmax(red[t], red[t + k]);
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  mx = red[0];
-  barrier(CLK_LOCAL_MEM_FENCE);
+  mx = work_group_reduce_max(mx);
   float z = 0.0f;
   for (int j = t; j < nk; j += 64) { sc[j] = exp(sc[j] - mx); z += sc[j]; }
-  red[t] = z;
+  const float inv = 1.0f / work_group_reduce_add(z);
   barrier(CLK_LOCAL_MEM_FENCE);
-  for (int k = 32; k > 0; k >>= 1) {
-    if (t < k) red[t] += red[t + k];
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  const float inv = 1.0f / red[0];
   float o = 0.0f;
   for (int j = 0; j < nk; ++j) o += sc[j] * vc[base + (size_t)j * D + t];
   out[(size_t)r * D + h * 64 + t] = o * inv;
@@ -174,7 +166,7 @@ __kernel void wh_ckv_pack(__global const float* ckv, __global const half* b, int
 #define CP 192
 __kernel void wh_cross_part(__global const float* q, int D, int n, __global const half* ck, __global const half* cv,
                             int A, int Ap, int S, __global float* pm, __global float* pl, __global float* po,
-                            __global const int* hmap, __global float* save) {
+                            __global const int* hmap, __global float* save, __global float* out) {
   const int h = get_group_id(0), part = get_group_id(1), r0 = get_group_id(2) * RB, t = get_local_id(0);
   const int nr = min(RB, n - r0), j0 = part * CP, j1 = min(A, j0 + CP), nj = max(0, j1 - j0);
   __local float qv[RB][64], sc[RB][CP], acc[RB][256];
@@ -216,12 +208,20 @@ __kernel void wh_cross_part(__global const float* q, int D, int n, __global cons
   }
   for (int r = 0; r < RB; ++r) acc[r][t] = o[r];
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (t < 64)
-    for (int r = 0; r < nr; ++r) {
-      const size_t i = ((size_t)h * S + part) * n + r0 + r;
-      po[i * 64 + t] = acc[r][t] + acc[r][t + 64] + acc[r][t + 128] + acc[r][t + 192];
-      if (t == 0) { pm[i] = mx[r]; pl[i] = z[r]; }
+  if (t < 64) {
+    if (S == 1) {  // Fuse wh_cross_comb when all positions fit in a single split.
+      for (int r = 0; r < nr; ++r) {
+        const float sum = acc[r][t] + acc[r][t + 64] + acc[r][t + 128] + acc[r][t + 192];
+        out[(size_t)(r0 + r) * D + h * 64 + t] = sum / z[r];
+      }
+    } else {
+      for (int r = 0; r < nr; ++r) {
+        const size_t i = ((size_t)h * S + part) * n + r0 + r;
+        po[i * 64 + t] = acc[r][t] + acc[r][t + 64] + acc[r][t + 128] + acc[r][t + 192];
+        if (t == 0) { pm[i] = mx[r]; pl[i] = z[r]; }
+      }
     }
+  }
 }
 // out[r][h * 64 + d] = sum over parts of exp(m_p - M) * o_p / sum of exp(m_p - M) * l_p. grid (64 * nh, n), local (64, 1).
 __kernel void wh_cross_comb(int D, int n, int S, __global const float* pm, __global const float* pl,
