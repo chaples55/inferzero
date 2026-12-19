@@ -418,11 +418,13 @@
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
     static const bool off = getenv("ARC_H8_E2E") && atoi(getenv("ARC_H8_E2E")) == 0;
     if (off || !h8_ || opt.dry || opt.no_weights || layers_.empty() || hp.moe || hp.hc || hp.gemma || hp.ds41 || hp.inkling || !hp.n_embd) return;
-    Layer& L = layers_[0];
+    Layer& L = hp.nanbeige && !nb_phys_.empty() ? nb_phys_[0] : layers_[0];
     const GpuWeight* w = L.qkv.N ? &L.qkv : L.wq.N ? &L.wq : nullptr;
     const int Mp = std::min(max_chunk, 256) / 32 * 32, E = hp.n_embd;
     if (!w || !L.attn_norm || Mp < 32 || w->K != E) return;
     struct Keep { int& r; int v; ~Keep() { r = v; } } keep{cur_T_, cur_T_};
+    struct NbBypass { bool& f; bool was; ~NbBypass() { f = was; } } nb_bp{nb_h8_bypass_, nb_h8_bypass_};
+    nb_h8_bypass_ = true;
     cur_T_ = Mp;
     if (!h8_takes(*w, Mp)) return;
     const int a_in = act32_for(false), N = w->N;
@@ -518,6 +520,40 @@
   // (packed: a staged weight in gemm_xw8's packed order, ARC_GEMM_XW_PACK; resident weights stay in the plain one)
   // (packed: 0 the plain order, 1 gemm_xw8's packed order, G > 1 that in ARC_GEMM_XW_WGL's blocks of G groups where
   //  the one-pass decode makes it (h8r_decode -DXW_WGLB), else 1. Returns the order made: 0, 1 or G)
+  // Opt-in/budgeted per-GpuWeight packed H8R cache for Nanbeige4.3 looped layers (ARC_NB_LOOP_H8=0/1/2,
+  // ARC_NB_LOOP_H8_GB=N): avoids re-running h8r_decode twice per chunk across the 2 loops (and across chunks).
+  // Default 0 keeps peak VRAM minimal on shared GPUs; =1 caches up to ARC_NB_LOOP_H8_GB (or safe auto headroom capped
+  // at 3.0 GiB leaving 4.0 GiB + driver_slack()); =2 caches all physical layers uncapped.
+  struct NbH8Entry { cl_mem wq = nullptr; int order = -1; size_t bytes = 0; };
+  std::map<const GpuWeight*, NbH8Entry> nb_h8_cache_;
+  size_t nb_h8_bytes_ = 0, nb_h8_budget_ = 0;
+  bool nb_h8_budget_init_ = false, nb_h8_bypass_ = false;
+  static int nb_loop_h8_mode() {
+    static const int m = getenv("ARC_NB_LOOP_H8") ? std::max(0, atoi(getenv("ARC_NB_LOOP_H8"))) : 0;
+    return m;
+  }
+  bool nb_h8_fits(size_t bytes) {
+    const int mode = nb_loop_h8_mode();
+    if (!mode || opt.dry) return false;
+    if (mode >= 2) return true;
+    if (!nb_h8_budget_init_) {
+      nb_h8_budget_init_ = true;
+      static const char* const gb_s = getenv("ARC_NB_LOOP_H8_GB");
+      if (gb_s) {
+        const double gb = std::max(0.0, atof(gb_s));
+        nb_h8_budget_ = (size_t)(gb * 1073741824.0);
+      } else {
+        const double dm = (double)device_mem();
+        const double used = (double)std::max<uint64_t>(gpu_bytes, zrt::D().device_bytes);
+        const double slack = driver_slack() + 4.0 * 1073741824.0;
+        const double room = dm > 0 ? std::max(0.0, dm - used - slack) : 2.0 * 1073741824.0;
+        nb_h8_budget_ = (size_t)std::min(room, 3.0 * 1073741824.0);
+      }
+      LOG_INF("inferzero: ARC_NB_LOOP_H8=1: loop H8R weight cache budget %.2f GiB\n",
+              nb_h8_budget_ / 1073741824.0);
+    }
+    return nb_h8_bytes_ + bytes <= nb_h8_budget_;
+  }
   int h8_prepare(const GpuWeight& w, cl_mem& wq, cl_mem& hh, int packed = 0) {
     if (w.wq && h8_row() && !p140_res_) {  // (p140_res_: the resident copy stays unrotated for the short chunks)
       if (packed) throw std::logic_error("h8_prepare: a resident weight in the packed order");
@@ -531,11 +567,44 @@
       return 0;
     }
     if (h8_row()) {
-      wq = stage_q_[w.role];
       auto it = h8_col_.find(&w);
       // (the block order only from the one-pass decode: h8r_weights rotates in place, within each group's region)
       const bool one = it != h8_col_.end() && h8_dec_ok(w);
       const int order = packed > 1 && !one ? 1 : packed;
+      if (hp.nanbeige && !nb_h8_bypass_ && nb_loop_h8_mode() > 0) {
+        auto cit = nb_h8_cache_.find(&w);
+        if (cit != nb_h8_cache_.end()) {
+          if (cit->second.order != order) {
+            if (one) h8r_decode(w, cit->second.wq, it->second, order);
+            else {
+              decode_w8(w, cit->second.wq, stage_h_[w.role]);
+              h8r_weights(w, cit->second.wq, stage_h_[w.role], order != 0);
+            }
+            cit->second.order = order;
+          }
+          wq = cit->second.wq;
+          hh = h8_col_.at(&w);
+          return cit->second.order;
+        }
+        const size_t qb = w8_bytes_q(w.N, w.K);
+        if (nb_h8_fits(qb)) {
+          cl_mem cq = buf(qb);
+          if (cq) {
+            if (one) {
+              h8r_decode(w, cq, it->second, order);
+              hh = it->second;
+            } else {
+              decode_w8(w, cq, stage_h_[w.role]);
+              hh = h8r_weights(w, cq, stage_h_[w.role], order != 0);
+            }
+            nb_h8_cache_.emplace(&w, NbH8Entry{cq, order, qb});
+            nb_h8_bytes_ += qb;
+            wq = cq;
+            return order;
+          }
+        }
+      }
+      wq = stage_q_[w.role];
       if (stage_owner_[w.role] != &w || !stage_h8_[w.role] || stage_packed_[w.role] != order) {
         if (one) {
           h8r_decode(w, wq, it->second, order);  // (decode + rotation in one pass, bit-identical)

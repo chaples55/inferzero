@@ -447,7 +447,8 @@
     const int ldq = (nh + 2 * nkv) * hd;
     const int a_in = act32_for(false);
     if (!W.wk.N) {  // (q, k, v stacked: one matmul, see load_attn / load_weights_nanbeige)
-      rmsnorm_quant(x_, 0, W.attn_norm, E, Mp, T, a_in);
+      H8Share sh(this);  // (with ARC_H8_NORM made by the norm; rmsnorm_h8 falls back to rmsnorm_quant when not taken)
+      rmsnorm_h8(x_, 0, W.attn_norm, E, Mp, T, a_in, W.wq);
       linear("gemm_qkv", W.wq, Mp, big_, ldq, 0, false, a_in);
     } else {
       H8Share sh(this);  // (one rotation of the input for the three, engine_h8.h; with ARC_H8_NORM made by the norm)

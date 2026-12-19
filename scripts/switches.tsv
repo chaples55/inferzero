@@ -41,10 +41,12 @@ ARC_DBG_PLE	logs, profiles and the KL tools	no	kind	stays hidden: test / log / p
 ARC_DBG_QSA	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
 ARC_DEBUG_JSON	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DEBUG_TOOLFIX	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_DFL_CPU	drafting	no	none	decide: named nowhere
 ARC_DFL_GAPMAX	drafting	no	none	registry row
 ARC_DFL_MIN	drafting	no	docs	registry row
 ARC_DFL_MIX	drafting	no	docs	registry row
 ARC_DFL_P	drafting	no	docs	registry row
+ARC_DFL_VOCAB	drafting	no	none	decide: named nowhere
 ARC_DIST_KEEP	packaging and setup	no	docs	stays hidden: packaging
 ARC_DRIVER_RESERVE_GB	memory and the memory plan	no	kind,userdoc	stays: a user option
 ARC_DS_ATTN_GH	a model's own path: DeepSeek-V4.1	yes	docs	retire
@@ -320,6 +322,8 @@ ARC_MOE_XW8_TEST	tests	no	kind	stays hidden: test / log / profile
 ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before
 ARC_MTP_TRACE	drafting	no	docs	registry row
 ARC_MTP_VOCAB	drafting	no	user,test	stays: a user option
+ARC_NB_LOOP_H8	a model's own path: Nanbeige4.3	no	none	decide: named nowhere
+ARC_NB_LOOP_H8_GB	a model's own path: Nanbeige4.3	no	none	decide: named nowhere
 ARC_NO_BATCH	command submission	no	userdoc	stays: a user option
 ARC_NO_GU_FLT	the prompt GEMMs	yes	docs	retire
 ARC_NO_KCACHE	the kernels' build and cache	no	docs	registry row

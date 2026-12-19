@@ -119,7 +119,9 @@
       }
       W.wo = load_w(p + "attn_output.weight");
       expect(W.wo, hp.n_embd, hp.n_head * hp.head_dim, p + "attn_output.weight");
-      if (f_.get(p + "ffn_gate.weight").type == f_.get(p + "ffn_up.weight").type) {
+      // Keep gate and up unstacked under H8/p140_ so layer_ffn unlocks rmsnorm_h8, fused SwiGLU (acc=2 / linear_gu),
+      // and zero-copy H8Src for gemm_down instead of materializing a 2 * n_ff buffer + swiglu_quant pass.
+      if (!p140_ && !h8_ && f_.get(p + "ffn_gate.weight").type == f_.get(p + "ffn_up.weight").type) {
         W.gate = load_w_stack({p + "ffn_gate.weight", p + "ffn_up.weight"});
         expect(W.gate, 2 * hp.n_ff, hp.n_embd, p + "ffn_gate.weight + ffn_up.weight");
       } else {
