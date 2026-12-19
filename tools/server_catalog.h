@@ -418,7 +418,10 @@ static std::vector<ModelInfo> scan_models() {
       {"Inkling-2-Mini-UD-Q8_K_XL.gguf", {"inkling-2-mini", "inkling"}},
       // (the launchers' downloads (scripts/model-catalog.ps1): the ids these files had, with a shortcut)
       {"Inkling-2-Mini-UD-IQ4_XS.gguf", {"inkling-2-mini-ud-iq4_xs", "inkling"}},
-      {"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", {"qwen4-35b-a3b", "qwen4"}}};
+      {"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", {"qwen4-35b-a3b", "qwen4"}},
+      {"Spark-X2.6-4B-Q4_K_M.gguf", {"spark-x2.6-4b-q4", "spark-q4"}},
+      {"Spark-X2.6-4B-Q6_K.gguf", {"spark-x2.6-4b", "spark"}},
+      {"Spark-X2.6-4B-Q8_0.gguf", {"spark-x2.6-4b-q8", "spark-q8"}}};
   std::vector<ModelInfo> out;
   for (size_t i = 0; i < cands.size(); ++i) {
     const Cand& c = cands[i];
@@ -498,6 +501,7 @@ static std::vector<ModelInfo> scan_models() {
     m.supported = m.supported || m.arch == "deepseek41";
     if (m.arch == "deepseek41") m.note = ds41_note();
     m.supported = m.supported || m.arch == "qwen4exp";  // (Qwen3.8 Flash Next: inferzero only, experts streamed)
+    m.supported = m.supported || m.arch == "spark2_5";  // (Spark-X2.5 / Spark-X2.6 dense Transformer, #95)
     // (Qwen4-35B-A3B: offered as experimental on today's Flash Next path (the user, 2026-12-04 evening, reversing the
     //  morning's "never released on this path"), for users to test. Its KL is within the limit (0.0133 sparse,
     //  docs/design-qwen4.md); speed is untuned, and the shared GEMM layer's version will replace this path)
