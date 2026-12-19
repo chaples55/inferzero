@@ -432,6 +432,7 @@ ARC_WH_FT	the encoders (vision, audio, speech)	yes	docs	catalog + tuner
 ARC_WH_GEMV	the encoders (vision, audio, speech)	yes	docs	retire
 ARC_WH_Q2	the encoders (vision, audio, speech)	yes	docs	registry row
 ARC_WH_RB	the encoders (vision, audio, speech)	yes	docs	catalog + tuner
+ARC_WH_XMX	the encoders (vision, audio, speech)	no	docs	registry row
 ARC_WIDE_ROWS	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_X16	the f16 GEMM	yes	sweep,kind	catalog + tuner
 ARC_X16_CG	the f16 GEMM	yes	kind	catalog + tuner
