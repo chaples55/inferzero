@@ -39,6 +39,7 @@ __kernel void dfl_conv_add(__global float* x, __global const float* t, __global 
 }
 // Fused grouped dynamic causal conv (half=1) + residual add (x += conv) + RMSNorm + f32 hout + INT8 quant.
 // Collapses dfl_conv + dfl_add + dfl_norm into a single launch and skips the dfl_h_ round-trip.
+// Processes 4 floats at a time in the conv+add pass to stay well under 128 GRFs (zero spill, zero private).
 // grid: (256, rows), local: (256, 1). (E % 256 == 0).
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void dfl_conv_add_norm_quant(__global float* x, __global const float* t, __global const float* dyn,
@@ -49,60 +50,45 @@ __kernel void dfl_conv_add_norm_quant(__global float* x, __global const float* t
   const int m = get_group_id(1), sg = get_sub_group_id(), nsg = get_num_sub_groups();
   const int lane = get_sub_group_local_id(), N = E / G, n_sb = E / 256;
   __global float* xr = x + (size_t)m * E;
-  float xv0[16];
   float ss = 0.0f;
   for (int s = sg; s < n_sb; s += nsg) {
     const int base = s * 256 + 16 * lane;
-    const float16 xo = vload16(0, xr + base);
-    float acc[16] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (int k = 0; k < K && k <= m; ++k) {
-      const float16 tv = vload16(0, t + (size_t)(m - k) * E + base);
-      const float16 bv = vload16(0, base_w + (size_t)k * E + base);
-      const size_t doff = (size_t)m * ldd + (size_t)(half_ * K + k) * N;
-      const float ta[16] = {tv.s0, tv.s1, tv.s2, tv.s3, tv.s4, tv.s5, tv.s6, tv.s7,
-                            tv.s8, tv.s9, tv.sa, tv.sb, tv.sc, tv.sd, tv.se, tv.sf};
-      const float ba[16] = {bv.s0, bv.s1, bv.s2, bv.s3, bv.s4, bv.s5, bv.s6, bv.s7,
-                            bv.s8, bv.s9, bv.sa, bv.sb, bv.sc, bv.sd, bv.se, bv.sf};
-#pragma unroll
-      for (int i = 0; i < 16; ++i) acc[i] += (ba[i] + dyn[doff + (base + i) / G]) * ta[i];
-    }
-    const float xa[16] = {xo.s0, xo.s1, xo.s2, xo.s3, xo.s4, xo.s5, xo.s6, xo.s7,
-                          xo.s8, xo.s9, xo.sa, xo.sb, xo.sc, xo.sd, xo.se, xo.sf};
-#pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      acc[i] = xa[i] + acc[i];
-      ss += acc[i] * acc[i];
-    }
-    vstore16((float16)(acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7],
-                       acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15]),
-             0, xr + base);
-    if (s == sg) {
-#pragma unroll
-      for (int i = 0; i < 16; ++i) xv0[i] = acc[i];
+    for (int c4 = 0; c4 < 16; c4 += 4) {
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      for (int k = 0; k < K && k <= m; ++k) {
+        const float4 tv = vload4(0, t + (size_t)(m - k) * E + base + c4);
+        const float4 bv = vload4(0, base_w + (size_t)k * E + base + c4);
+        const size_t doff = (size_t)m * ldd + (size_t)(half_ * K + k) * N;
+        a0 += (bv.x + dyn[doff + (base + c4 + 0) / G]) * tv.x;
+        a1 += (bv.y + dyn[doff + (base + c4 + 1) / G]) * tv.y;
+        a2 += (bv.z + dyn[doff + (base + c4 + 2) / G]) * tv.z;
+        a3 += (bv.w + dyn[doff + (base + c4 + 3) / G]) * tv.w;
+      }
+      const float4 xo = vload4(0, xr + base + c4);
+      a0 = xo.x + a0;
+      a1 = xo.y + a1;
+      a2 = xo.z + a2;
+      a3 = xo.w + a3;
+      ss += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3;
+      vstore4((float4)(a0, a1, a2, a3), 0, xr + base + c4);
     }
   }
   ss = work_group_reduce_add(ss);
   const float r = rsqrt(ss / E + eps);
   for (int s = sg; s < n_sb; s += nsg) {
     const int base = s * 256 + 16 * lane;
-    const float16 wa = vload16(0, nw + base);
-    const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7,
-                          wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
     float v[16];
-    if (s == sg) {
 #pragma unroll
-      for (int i = 0; i < 16; ++i) v[i] = xv0[i] * r * wv[i];
-    } else {
-      const float16 xr2 = vload16(0, xr + base);
-      const float xb[16] = {xr2.s0, xr2.s1, xr2.s2, xr2.s3, xr2.s4, xr2.s5, xr2.s6, xr2.s7,
-                            xr2.s8, xr2.s9, xr2.sa, xr2.sb, xr2.sc, xr2.sd, xr2.se, xr2.sf};
-#pragma unroll
-      for (int i = 0; i < 16; ++i) v[i] = xb[i] * r * wv[i];
+    for (int c4 = 0; c4 < 16; c4 += 4) {
+      // Same work-item reads back the values it just stored to xr + base + c4 (coherent in OpenCL, hot in L1).
+      const float4 xb = vload4(0, xr + base + c4);
+      const float4 wa = vload4(0, nw + base + c4);
+      v[c4 + 0] = xb.x * r * wa.x;
+      v[c4 + 1] = xb.y * r * wa.y;
+      v[c4 + 2] = xb.z * r * wa.z;
+      v[c4 + 3] = xb.w * r * wa.w;
+      vstore4((float4)(v[c4 + 0], v[c4 + 1], v[c4 + 2], v[c4 + 3]), 0, hout + (size_t)m * E + base + c4);
     }
-    vstore16((float16)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
-                       v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]),
-             0, hout + (size_t)m * E + base);
     quant_store16(v, s, m, M, E, aq, asc, absum, act32);
   }
 }
