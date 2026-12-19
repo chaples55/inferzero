@@ -255,14 +255,33 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 // out, r = v - q * amax / 127, with a per-token scale of its own (the token's largest |r|), the same layout and
 // rounding; aqh2 / asch2. The GEMM runs a second time on it and adds (engine_h8.h h8_matmul), so a value is carried in
 // ~15 bits instead of 8 (as precise mode's quant_act32_q2 for the plain path)
+#if defined(XW_PACKA_OUT) && defined(H8A_RPT) && H8A_RPT > 1
+#define H8A_COAL 1
+#ifndef H8A_NBK
+#error "h8r_act: H8A_NBK required when H8A_RPT > 1"
+#endif
+// Bank-conflict-free half stride: lanes 0..7 and 8..15 hit distinct SLM banks on writes.
+#define H8A_HSTR (H8A_RPT * 8 + ((H8A_RPT >= 4) ? 8 : 0))
+#else
+#define H8A_COAL 0
+#endif
+
 __kernel void h8r_act(__global const uint* restrict aq, __global const float* restrict asc, int act32,
                       __global uint* restrict aqh, __global float* restrict asch, int M, int K
 #ifdef Q2
                       , __global uint* restrict aqh2, __global float* restrict asch2
 #endif
                       ) {
+#if H8A_COAL
+  __local float red[H8A_RPT][H8A_NBK];
+  __local uint pk[2][H8A_NBK][2][H8A_HSTR];
+  const int sg = get_sub_group_id();
+  const int bk = sg / H8A_RPT, mr = sg % H8A_RPT;
+  const int m0 = (int)get_group_id(0) * H8A_RPT, m = m0 + mr;
+#else
   __local float red[32];
   const int m = get_group_id(0), bk = get_sub_group_id();
+#endif
   const uint l = get_sub_group_local_id();
   float v[ROT_NV];
 #ifdef H8F
@@ -300,13 +319,42 @@ __kernel void h8r_act(__global const uint* restrict aq, __global const float* re
   // (the token's largest value over its blocks, one sub-group each, through local memory: a work_group_reduce_max
   //  here cost a 1 KB spill on Xe-LPG, ocloc mtl 2026-11-17)
   float amax = sub_group_reduce_max(rot_amax(v));
+#if H8A_COAL
+  if (l == 0) red[mr][bk] = amax;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  amax = 0.0f;
+  for (int i = 0; i < H8A_NBK; ++i) amax = fmax(amax, red[mr][i]);
+#else
   if (l == 0) red[bk] = amax;
   barrier(CLK_LOCAL_MEM_FENCE);
   amax = 0.0f;
   for (int i = 0; i < K / HB; ++i) amax = fmax(amax, red[i]);
+#endif
   if (bk == 0 && l == 0) asch[m] = rot_scale(amax);
   const float iv = amax > 0.0f ? 127.0f / amax : 0.0f;
-#ifdef XW_PACKA_OUT
+#if H8A_COAL
+  // Stage H8A_RPT consecutive rows in SLM and flush contiguous bursts (256 B/half at H8A_RPT=8).
+  const int id = mr * 16 + (int)l;
+  const int h_out = id / (H8A_RPT * 8), rem = id % (H8A_RPT * 8);
+  const size_t tg = (size_t)(m0 / 8);
+#ifdef XW_WGLA
+#define H8A_STEP (128 * XW_WGLA)
+  const size_t base_off = (tg / XW_WGLA) * (size_t)(K / 64) * H8A_STEP + (tg % XW_WGLA) * 128 +
+                          (size_t)h_out * 64 + (size_t)(m0 % 8) * 8 + (size_t)rem;
+#else
+#define H8A_STEP 128
+  const size_t base_off = tg * (size_t)(K / 64) * 128 + (size_t)h_out * 64 +
+                          (size_t)(m0 % 8) * 8 + (size_t)rem;
+#endif
+  const size_t c_base = (size_t)bk * (HB / 64);
+#pragma unroll
+  for (int r = 0; r < ROT_NV / 4; ++r) {
+    const int pbuf = r & 1;
+    pk[pbuf][bk][l >> 3][mr * 8 + (l & 7)] = rot_pack(v + 4 * r, iv);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    aqh[base_off + (c_base + (size_t)r) * H8A_STEP] = pk[pbuf][bk][h_out][rem];
+  }
+#elif defined(XW_PACKA_OUT)
   // (gemm_xw8 -DXW_PACKA's order, engine_xw.h ARC_GEMM_XW_PACK: [M / 8][K / 64][2 halves][8 rows][8 words]; lane l's
   //  word is word l % 8 of half l / 8 of chunk bk * HB / 64 + r, 128 uints a chunk)
 #ifdef XW_WGLA
@@ -336,12 +384,28 @@ __kernel void h8r_act(__global const uint* restrict aq, __global const float* re
   for (int j = 0; j < ROT_NV; ++j) v[j] -= (float)clamp((int)rint(v[j] * iv), -127, 127) * st;
   float amax2 = sub_group_reduce_max(rot_amax(v));
   barrier(CLK_LOCAL_MEM_FENCE);
+#if H8A_COAL
+  if (l == 0) red[mr][bk] = amax2;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  amax2 = 0.0f;
+  for (int i = 0; i < H8A_NBK; ++i) amax2 = fmax(amax2, red[mr][i]);
+#else
   if (l == 0) red[bk] = amax2;
   barrier(CLK_LOCAL_MEM_FENCE);
   amax2 = 0.0f;
   for (int i = 0; i < K / HB; ++i) amax2 = fmax(amax2, red[i]);
+#endif
   if (bk == 0 && l == 0) asch2[m] = rot_scale(amax2);
   const float iv2 = amax2 > 0.0f ? 127.0f / amax2 : 0.0f;
+#if H8A_COAL
+#pragma unroll
+  for (int r = 0; r < ROT_NV / 4; ++r) {
+    const int pbuf = r & 1;
+    pk[pbuf][bk][l >> 3][mr * 8 + (l & 7)] = rot_pack(v + 4 * r, iv2);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    aqh2[base_off + (c_base + (size_t)r) * H8A_STEP] = pk[pbuf][bk][h_out][rem];
+  }
+#else
   __global uint* ar2 = aqh2 + ao;
 #ifdef XW_PACKA_OUT
 #pragma unroll
@@ -350,6 +414,11 @@ __kernel void h8r_act(__global const uint* restrict aq, __global const float* re
 #pragma unroll
   for (int r = 0; r < ROT_NV / 4; ++r) intel_sub_group_block_write(ar2 + r * SG, rot_pack(v + 4 * r, iv2));
 #endif
+#endif
+#endif
+#undef H8A_COAL
+#ifdef H8A_HSTR
+#undef H8A_HSTR
 #endif
 }
 

@@ -104,7 +104,7 @@ void linear(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int
 bool linear_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C, int ldc, bool act32, bool fused,
                const std::source_location from = std::source_location::current()) {
   if (g.outch) return false;  // (ARC_OUTCH=1: each product adds its own column)
-  if (!gemm_shared()) return fused ? xw_gu_matmul(g, u, Mp, C, ldc, act32) : gemv_gu(g, u, Mp, C, from);
+  if (!gemm_shared()) return fused ? xw_gu_matmul(g, u, Mp, C, ldc, act32) : gemv_gu(g, u, Mp, C, ldc, from);
   gemm::GemmOp op;
   op.op = gemm::OpKind::GateUp;
   op.name = "gemm_gate_up", op.w = &g, op.w2 = &u, op.Mp = Mp, op.C = C, op.ldc = ldc, op.act32 = act32, op.fused = fused;
@@ -168,10 +168,13 @@ bool gemm_run(const gemm::GemmOp& op) {
       {
         const GemmRouteScope rs(*this, r);
         taken = op.fused ? xw_gu_matmul(*op.w, *op.w2, op.Mp, op.C, op.ldc, op.act32)
-                         : gemv_gu(*op.w, *op.w2, op.Mp, op.C, *op.from);
+                         : gemv_gu(*op.w, *op.w2, op.Mp, op.C, op.ldc, *op.from);
       }
       // (only a form that ran is a plan: one not taken leaves the caller's two linear calls, planned themselves)
-      if (taken) gemm_check_plan(op.op, {r, gemm::shape_of(cur_T_), op.fused ? "prompt chunk, fused" : "one token"}, op.name, op.w);
+      if (taken)
+        gemm_check_plan(op.op, {r, gemm::shape_of(cur_T_),
+                                op.fused ? "prompt chunk, fused" : cur_T_ == 1 ? "one token" : "few tokens"},
+                        op.name, op.w);
       return taken;
     }
     case gemm::OpKind::F32:

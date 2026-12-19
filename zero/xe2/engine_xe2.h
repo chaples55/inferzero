@@ -570,20 +570,13 @@
     return (hd <= 128 || split_d == 2) ? 8 : 4;
   }
   // Effective (NT, NH) for attn_fx_x8: with FX_SPLIT_D=2 each (tg, hh) uses 2 sub-groups.
-  // Default cap is FX_NRG <= 8 (18 KB SLM -> 3 WGs/Xe-core); explicit WG/PLAN allows FX_NRG <= 16 (36 KB SLM).
+  // Cap FX_NRG <= 16 (32 SGs: 32 KB K/V + 16 KB qk_slm + 4 KB p_slm = 52 KB <= 64 KB SLM).
   void attnfx8_wg(int split_d, int& nt, int& nh) const {
     nt = fx_nt_;
     nh = fx_nh_;
     if (split_d != 2) return;
     const int hpg = hp.n_head / hp.n_head_kv;
-    static const bool user_wg = [] {
-      if (getenv("ARC_ATTN_FX_WG")) return true;
-      const char* p = getenv("ARC_ATTN_PLAN");
-      if (!p) return false;
-      const std::string s(p);
-      return s.find("nt=") != std::string::npos || s.find("nh=") != std::string::npos;
-    }();
-    const int nrg_cap = user_wg ? 16 : 8;
+    const int nrg_cap = 16;
     while (nh > 1 && nh > nrg_cap) {
       int d = nh - 1;
       while (hpg % d) --d;
@@ -625,10 +618,10 @@
       if (rt == 4 && !grf256_req) grf128 = true;
     }
     const std::string pfd = (pf ? " -DFX_PF" : "") + (pfd_n != 1 ? " -DFX_PFD=" + std::to_string(pfd_n) : std::string());
-    // (ARC_ATTN_FX_QRE=0 / 1, 2026-12-04: the query read again each span, -DFX_QRE; the default per GPU kind, the
-    //  kind's entry (fx_qre: its measurements in the note on attn_fx's re-read query above). Not added twice when
-    //  ARC_ATTN_FX_DEFS already names it)
-    const bool qre = ap.fx_qre && extra.find("FX_QRE") == std::string::npos;
+    // (ARC_ATTN_FX_QRE=0 / 1, 2026-12-04: the query read again each span, -DFX_QRE; default ON for 8-lane
+    //  attn_fx_x8 to hit 0 spills at 256 GRF on both HD=128 and HD=256 unless ARC_ATTN_FX_QRE=0.)
+    static const bool qre_off = getenv("ARC_ATTN_FX_QRE") && atoi(getenv("ARC_ATTN_FX_QRE")) == 0;
+    const bool qre = (cl_.sg8 ? !qre_off : ap.fx_qre) && extra.find("FX_QRE") == std::string::npos;
     return std::string(grf128 ? "" : "-cl-intel-256-GRF-per-thread ") + "-DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
            " -DNT=" + std::to_string(nt) + " -DNH=" + std::to_string(nh) + x8_opts + pfd + (qre ? " -DFX_QRE" : "") +
            (cl_.sg8 && attn_xemu() ? " -DATTN_XMX_EMU" : "") + extra +

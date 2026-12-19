@@ -301,19 +301,44 @@ int gemv1_rows(const GpuWeight& w, bool& vk) const {
   return gemv_rows_by_threads(w, vk ? gemv_v_rows(w) : w.N <= 4096 ? 1 : w.N <= 8192 ? 2 : w.N <= 65536 ? 4 : 2);
 }
 
-// One token: the FFN's gate and up GEMVs in one launch (decode.cl -DGU2, QUEUE 33.5): rows [0, F) of gate and
-// [0, F) of up at C + F, each row computed by the kernel, grows and register file of its own launch, bit for bit;
-// one launch of 2F rows instead of two of F (a B60's 27B: 4,096 FFN launches of ~135 us per 32 steps). Off by
-// default until measured: ARC_GEMV_GU=1. false: not taken (two launches as before)
-bool gemv_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C,
+// One token or 2-8 tokens: the FFN's gate and up GEMVs in one launch (decode.cl -DGU2, QUEUE 33.5): rows [0, F) of
+// gate and [0, F) of up at C + F, each row computed by the kernel, grows and register file of its own launch, bit for
+// bit; one launch of 2F rows instead of two of F. Off by default until measured: ARC_GEMV_GU=1. false: not taken.
+bool gemv_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C, int ldc = 0,
              const std::source_location plan_loc = std::source_location::current()) {
   const PlanScope plan_scope(this, &g, plan_loc);  // (ARC_GEMM_PLAN=1: the gate's weight stands for both)
   static const bool on = getenv("ARC_GEMV_GU") && atoi(getenv("ARC_GEMV_GU")) != 0;
-  if (!on || cur_T_ != 1 || q2mm_ || !g.raw || !u.raw || g.type != u.type || g.N != u.N || g.K != u.K ||
+  if (!on || cur_T_ < 1 || cur_T_ > 8 || q2mm_ || !g.raw || !u.raw || g.type != u.type || g.N != u.N || g.K != u.K ||
       &g == &lm_head_ || &u == &lm_head_)
     return false;
   if (g.iq3t != u.iq3t) return false;  // (one kernel for both: one layout, ARC_IQ3S_TILE)
   if (g.host || u.host) return false;  // (host memory: matmul1's pieces, #99; one launch of both would read it all)
+  if (ldc != 0 && ldc != 2 * g.N) return false;
+  if (cur_T_ >= 2) {
+    gemm::GemvMtParams mg, mu;
+    plan_gemv_mt(g, 0, mg);
+    plan_gemv_mt(u, 0, mu);
+    if (mg.vk != mu.vk || mg.fused != mu.fused || mg.rows != mu.rows || mg.tb != mu.tb ||
+        mg.grf256 != mu.grf256 || mg.head || mu.head || (g.N % mg.rows) != 0)
+      return false;
+    const bool vk = mg.vk, fuse = mg.fused;
+    const int gr = mg.rows;
+    const std::string defs = std::string(mg.grf256 ? "-cl-intel-256-GRF-per-thread " : "") + "-DQT=" +
+                             std::to_string(g.type) + " -DGROWS=" + std::to_string(gr) + " -DTB=" +
+                             std::to_string(mg.tb) + head_defs(false) + " -DGU2" +
+                             (fuse ? " -DQ2F" + q2_defs_ : std::string()) + iq3t_def(g) +
+                             gv_mask_def(g, vk) + gv_sgn_def() + q6k_sg_def(g, vk);
+    cl_kernel k = kernel("decode", defs, vk ? "gemv_mt_v" : "gemv_mt");
+    q2_fused_ = fuse;
+    int N = g.N, K = g.K, M = Mp, T = cur_T_, out_ldc = 2 * g.N, c_off = 0, a = 0;
+    rd_bytes += raw_bytes(g) + raw_bytes(u);
+    set_args(k, 0, g.raw, N, K, tabs_, aq_, asc_, absum_, M, T, C, out_ldc, c_off, a, u.raw);
+    const size_t sgs = (size_t)N / gr;
+    size_t g1 = (2 * sgs * 16 + 255) / 256 * 256, l1 = 256;
+    launch_bytes(gemv_bytes(raw_bytes(g) + raw_bytes(u), K, 2ull * N, fuse ? 2 * T : T, a));
+    run("gemm_gate_up", k, 1, &g1, &l1);
+    return true;
+  }
   if (!g.guk) {
     bool vk = false;
     const int grows = gemv1_rows(g, vk);  // (matmul1's kernel and rows for one of the matrices)
@@ -536,11 +561,11 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
     //  take 2 instead of 1; not Q6_K (its 1 row as measured) nor gemv_mt_v)
     if (const int kr = gemm_defaults().gemv_mt_rows; !m.vk && w.type != GGML_Q6_K && kr > gr) gr = kr;
   }
-  // (ARC_GEMV_MT_ROWS=1..8, a test: gemv_mt's rows a sub-group, the rule above off; not gemv_mt_v (vk) or its fused
-  //  form, nor one token. -1 or unset: the rule. Bit for bit, a row's sums do not depend on its sub-group)
+  // (ARC_GEMV_MT_ROWS=1..8, a test: gemv_mt's (or Q6_K gemv_mt_v's) rows a sub-group, the rule above off;
+  //  not other gemv_mt_v types or one token. -1 or unset: the rule. Bit for bit.)
   {
     static const int mt_rows = getenv("ARC_GEMV_MT_ROWS") ? std::clamp(atoi(getenv("ARC_GEMV_MT_ROWS")), -1, 8) : -1;
-    if (mt_rows >= 1 && !m.vk) gr = mt_rows;
+    if (mt_rows >= 1 && (!m.vk || w.type == GGML_Q6_K)) gr = mt_rows;
   }
   // (two-pass mode, 2-8 tokens: gemv_mt_v with the residuals as TB further slots, -DQ2F, both passes in one launch;
   //  for 5-8 tokens use GROWS = 1 and 256 GRFs so acc[1][2*T] (up to 32 GRFs in SIMD16) stays spill-free)

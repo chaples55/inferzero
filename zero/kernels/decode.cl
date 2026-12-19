@@ -2528,10 +2528,61 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
 #ifndef TB
 #define TB 2
 #endif
+#if QT == Q6_K && GROWS == 1 && !defined(MT_NO_PF)
+// 1-superblock software pipelining helpers for Q6_K gemv_mt_v (GROWS == 1 only: avoids register spills at GROWS >= 2).
+// Strictly bit-identical to vblock / vblock_q6k_sg.
+#ifdef Q6K_SG_VBLOCK
+typedef struct { uint4 lq; uint2 hq; uint sd; } q6k_mt_raw_t;
+inline q6k_mt_raw_t q6k_mt_ld(__global const uchar* p, int ib) {
+  __global const uint* pu = (__global const uint*)p;
+  q6k_mt_raw_t r;
+  r.lq = vload4(ib, pu);
+  r.hq = vload2(ib, pu + 32);
+  const uint sw = *(__global const ushort*)(p + 192 + 2 * ib);
+  const uint d_raw = ib == 0 ? (uint)(*(__global const ushort*)(p + 208)) : 0u;
+  r.sd = sw | (d_raw << 16);
+  return r;
+}
+inline void q6k_mt_dec(q6k_mt_raw_t r, int lane, uint* w, float* d, int* sc0, int* sc1) {
+  q6k_sg_dec(r.lq, r.hq, r.sd, lane, w, d, sc0, sc1);
+}
+#else
+typedef struct { uint4 l0, l1; uint4 h0, h1; uint sd; } q6k_mt_raw_t;
+inline q6k_mt_raw_t q6k_mt_ld(__global const uchar* p, int ib) {
+  const int nn = ib >> 2, quarter = ib & 3;
+  __global const uint* puL = (__global const uint*)(p + 64 * nn + ((quarter & 1) ? 32 : 0));
+  __global const uint* puH = (__global const uint*)(p + 128 + 32 * nn);
+  q6k_mt_raw_t r;
+  r.l0 = vload4(0, puL);
+  r.l1 = vload4(1, puL);
+  r.h0 = vload4(0, puH);
+  r.h1 = vload4(1, puH);
+  const uint sw = *(__global const ushort*)(p + 192 + 2 * ib);
+  const uint d_raw = (uint)(*(__global const ushort*)(p + 208));
+  r.sd = sw | (d_raw << 16);
+  return r;
+}
+inline void q6k_mt_dec(q6k_mt_raw_t r, int lane, uint* w, float* d, int* sc0, int* sc1) {
+  const int quarter = lane & 3;
+  const int lsh = quarter >= 2 ? 4 : 0, hsh = 2 * quarter;
+  *d = f16(r.sd >> 16);
+  *sc0 = (char)(r.sd & 0xFFu);
+  *sc1 = (char)((r.sd >> 8) & 0xFFu);
+  w[0] = sub32_bytes(((r.l0.x >> lsh) & 0x0F0F0F0Fu) | (((r.h0.x >> hsh) & 0x03030303u) << 4));
+  w[1] = sub32_bytes(((r.l0.y >> lsh) & 0x0F0F0F0Fu) | (((r.h0.y >> hsh) & 0x03030303u) << 4));
+  w[2] = sub32_bytes(((r.l0.z >> lsh) & 0x0F0F0F0Fu) | (((r.h0.z >> hsh) & 0x03030303u) << 4));
+  w[3] = sub32_bytes(((r.l0.w >> lsh) & 0x0F0F0F0Fu) | (((r.h0.w >> hsh) & 0x03030303u) << 4));
+  w[4] = sub32_bytes(((r.l1.x >> lsh) & 0x0F0F0F0Fu) | (((r.h1.x >> hsh) & 0x03030303u) << 4));
+  w[5] = sub32_bytes(((r.l1.y >> lsh) & 0x0F0F0F0Fu) | (((r.h1.y >> hsh) & 0x03030303u) << 4));
+  w[6] = sub32_bytes(((r.l1.z >> lsh) & 0x0F0F0F0Fu) | (((r.h1.z >> hsh) & 0x03030303u) << 4));
+  w[7] = sub32_bytes(((r.l1.w >> lsh) & 0x0F0F0F0Fu) | (((r.h1.w >> hsh) & 0x03030303u) << 4));
+}
+#endif
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                         __global const float* asc, __global const ushort* absum, int M, int T, __global float* C,
-                        int ldc, int c_off, int accumulate) {
+                        int ldc, int c_off, int accumulate GU2_ARG) {
   // Token-outer form: the GROWS rows' blocks are decoded first, then each token's activations are loaded once for
   // all rows (instead of once per row: half the activation reads with 2 rows, one scale load per token
   // instead of one per row and token), each half block (4 words) one half ahead of its use, so a load is always in
@@ -2560,7 +2611,9 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
 #endif
   __local uint kt[VB_TABLES];
   vb_tables(kt, tabs);
-  const int lane = get_sub_group_local_id(), r0 = (get_global_id(0) / 16) * GROWS;
+  const int lane = get_sub_group_local_id();
+  int r0 = (get_global_id(0) / 16) * GROWS;
+  GU2_SWITCH(r0)
   const int nsb = K / 256, ib = lane % 8, hs = lane / 8, K4 = K / 4;
   __global const uchar* rp[GROWS];
 #pragma unroll
@@ -2570,6 +2623,14 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
   for (int r = 0; r < GROWS; ++r)
 #pragma unroll
     for (int t = 0; t < TB; ++t) acc[r][t] = 0.0f;
+#if QT == Q6_K && GROWS == 1 && !defined(MT_NO_PF)
+  q6k_mt_raw_t q6_cur[GROWS];
+  if (nsb > 0) {
+    const int s_init = hs < nsb ? hs : 0;
+#pragma unroll
+    for (int r = 0; r < GROWS; ++r) q6_cur[r] = q6k_mt_ld(rp[r] + (size_t)s_init * BBP, ib);
+  }
+#endif
   for (int sp = 0; sp < nsb; sp += 2) {
     const bool has = sp + hs < nsb;
     const int s = has ? sp + hs : sp;
@@ -2584,7 +2645,9 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
     int s0r[GROWS], s1r[GROWS];
 #pragma unroll
     for (int r = 0; r < GROWS; ++r) {
-#if QT == Q6_K && defined(Q6K_SG_VBLOCK)
+#if QT == Q6_K && GROWS == 1 && !defined(MT_NO_PF)
+      q6k_mt_dec(q6_cur[r], lane, w[r], &dr[r], &s0r[r], &s1r[r]);
+#elif QT == Q6_K && defined(Q6K_SG_VBLOCK)
       vblock_q6k_sg(rp[r] + (size_t)s * BBP, lane, w[r], &dr[r], &s0r[r], &s1r[r]);
 #else
       float dmin;
@@ -2592,6 +2655,16 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
       vblock(rp[r] + (size_t)s * BBP, ib, kt, w[r], &dr[r], &dmin, &s0r[r], &s1r[r], &mn0, &mn1);
 #endif
     }
+#if QT == Q6_K && GROWS == 1 && !defined(MT_NO_PF)
+    // Overlap next superblock's (sp + 2) DRAM loads with the t = 0..TB-1 DP4a compute loop.
+    q6k_mt_raw_t q6_nx[GROWS];
+    const bool has_nx = sp + 2 < nsb;
+    if (has_nx) {
+      const int s_nx = sp + 2 + hs < nsb ? sp + 2 + hs : sp + 2;
+#pragma unroll
+      for (int r = 0; r < GROWS; ++r) q6_nx[r] = q6k_mt_ld(rp[r] + (size_t)s_nx * BBP, ib);
+    }
+#endif
 #pragma unroll
     for (int t = 0; t < TB; ++t) {
       __global const uint* apt = ap + MT_APO(t);
@@ -2651,6 +2724,12 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
       for (int r = 0; r < GROWS; ++r) acc[r][t] += st * dr[r] * (float)(IMUL16(s0r[r]) * lo[r] + IMUL16(s1r[r]) * hi[r]);
 #endif
     }
+#if QT == Q6_K && GROWS == 1 && !defined(MT_NO_PF)
+    if (has_nx) {
+#pragma unroll
+      for (int r = 0; r < GROWS; ++r) q6_cur[r] = q6_nx[r];
+    }
+#endif
   }
 #ifdef Q2F
 #pragma unroll
@@ -2690,7 +2769,7 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_mt(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                       __global const float* asc, __global const ushort* absum, int M, int T, __global float* C,
-                      int ldc, int c_off, int accumulate) {
+                      int ldc, int c_off, int accumulate GU2_ARG) {
   // Token-outer form (as gemv_mt_v): the GROWS rows are staged and decoded first, then each token's activations
   // are loaded once for all rows, half a block ahead of their use, without per-token branches (tokens t >= T
   // read token T - 1, results not stored; lanes past the last superblock read a valid block and get a zero scale).
@@ -2720,7 +2799,9 @@ __kernel void gemv_mt(__global const uchar* raw, int N, int K, __global const ui
   const uint* aux = tabs;
 #endif
   barrier(CLK_LOCAL_MEM_FENCE);
-  const int lane = get_sub_group_local_id(), r0 = (get_global_id(0) / 16) * GROWS;
+  const int lane = get_sub_group_local_id();
+  int r0 = (get_global_id(0) / 16) * GROWS;
+  GU2_SWITCH(r0)
   const int nsb = K / 256, K4 = K / 4;
   float acc[GROWS][TB];
 #pragma unroll

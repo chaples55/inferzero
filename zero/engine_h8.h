@@ -506,13 +506,25 @@
     int a32 = act32 ? 1 : 0, M = Mp, KK = K;
     if (h8_row()) {
       // (gemm_xw8's packed order where it will read them, ARC_GEMM_XW_PACK: engine_xw.h xw_pack_a)
+      const bool pack_a = xw_pack_a(Mp, K);
+      const int nbk = K / hb;
+      int rpt = 1;
+      if (pack_a) {
+        // Keep lws = 16 * nbk * rpt <= 512 (DG2 max work-group size).
+        for (int cand : {8, 4, 2}) {
+          if (Mp % cand == 0 && nbk * cand <= 32) { rpt = cand; break; }
+        }
+      }
+      const std::string coal_defs = rpt > 1
+          ? " -DH8A_RPT=" + std::to_string(rpt) + " -DH8A_NBK=" + std::to_string(nbk)
+          : std::string();
       cl_kernel k = h8r_kernel(hb, 0, "h8r_act", (h8_fsrc_ ? std::string(" -DH8F=0") : h8f_defs_) +
-                                                     (xw_pack_a(Mp, K) ? " -DXW_PACKA_OUT" : "") + xw_wgla_defs(Mp, K) +
-                                                     (h8_q2() ? " -DQ2" : ""));
+                                                     (pack_a ? " -DXW_PACKA_OUT" : "") + coal_defs +
+                                                     xw_wgla_defs(Mp, K) + (h8_q2() ? " -DQ2" : ""));
       set_args(k, 0, src, asc_, a32, h8_aq_, h8_asc_, M, KK);
       if (h8_q2()) set_args(k, 7, h8_aq2_, h8_asc2_);  // (after the 7 above: aqh2, asch2)
-      const size_t wg = 16 * (size_t)(K / hb);
-      size_t gws[1] = {wg * Mp}, lws[1] = {wg};
+      const size_t wg = 16 * (size_t)nbk * (size_t)rpt;
+      size_t gws[1] = {wg * (size_t)(Mp / rpt)}, lws[1] = {wg};
       run("h8_act", k, 1, gws, lws);
       return;
     }
