@@ -24,6 +24,7 @@
 #include "../src/chat_inkling.h"  // (Inkling 2)
 #include "../src/chat_deepseek.h"  // (DeepSeek-V4.1)
 #include "../src/chat_nanbeige.h"  // (Nanbeige4.3)
+#include "../src/chat_spark.h"  // (Spark-X2.5 / 2.6)
 #include "../src/chat_jinja.h"
 #include "../src/image.h"
 #include "../src/audio.h"
@@ -310,7 +311,9 @@ class Server {
     //  false drops it)
     q4_ = e.hp.qwen4;
     nanbeige_ = e.hp.nanbeige;
-    q38_ = !q4_ && !nanbeige_ && g.get_str("tokenizer.chat_template").find("reasoning_effort") != std::string::npos;
+    spark_ = e.hp.spark;
+    q38_ = !q4_ && !nanbeige_ && !spark_ &&
+           g.get_str("tokenizer.chat_template").find("reasoning_effort") != std::string::npos;
     can_preserve_ = q4_ || nanbeige_ ||
                     (!q38_ && g.get_str("tokenizer.chat_template").find("preserve_thinking") != std::string::npos);
     defaults_.temperature = (float)g.get_float("general.sampling.temp", 1.0);
@@ -346,6 +349,15 @@ class Server {
       user_tok_ = tok_.token(deepseek::kUser);
       const int tid = tok_.token(deepseek::kEos);
       if (tid >= 0) stop_ids_.push_back(tid);
+    } else if (spark_) {
+      jinja_ = std::make_unique<JinjaChat>(g.get_str("tokenizer.chat_template"),
+                                           "<｜start▁of▁sentence｜>", "<｜end▁of▁sentence｜>");
+      im_start_ = tok_.token("<|Bot|>");
+      if (im_start_ < 0) im_start_ = tok_.token("<｜start▁of▁sentence｜>");
+      user_tok_ = tok_.token("<|User|>");
+      const int tid = tok_.token("<｜end▁of▁sentence｜>");
+      if (tid >= 0) stop_ids_.push_back(tid);
+      think_close_ = "</think>";
     } else {
       im_start_ = tok_.token("<|im_start|>");
       for (const char* s : {"<|im_end|>", "<|endoftext|>"}) {
@@ -401,7 +413,9 @@ class Server {
     // (an OCR model: its own task prompt, tools/server_ocr.h; after the saved files became image parts: the web UI
     //  sends its images as files)
     if (ocr_) body = ocr_request(body);
-    return chatinput::render(body, tok_, {.gemma = jinja_.get(), .inkling = ink_, .ds41 = ds41_, .nanbeige = nanbeige_,
+    return chatinput::render(body, tok_, {.gemma = gemma_ ? jinja_.get() : nullptr,
+                                          .spark = spark_ ? jinja_.get() : nullptr,
+                                          .inkling = ink_, .ds41 = ds41_, .nanbeige = nanbeige_,
                                           .qwen38 = q38_, .qwen4 = q4_,
                                           .can_preserve = can_preserve_, .default_preserve = default_preserve_});
   }
@@ -569,7 +583,7 @@ class Server {
   Tokenizer& tok_;
   std::string model_id_, webui_;
   bool q38_ = false, gemma_ = false, ink_ = false;  // (ink_: Inkling 2, src/chat_inkling.h)
-  bool ds41_ = false, nanbeige_ = false;  // (DeepSeek-V4.1, Nanbeige4.3)
+  bool ds41_ = false, nanbeige_ = false, spark_ = false;  // (DeepSeek-V4.1, Nanbeige4.3, Spark2.5)
   int user_tok_ = -1;  // (Inkling 2, DeepSeek-V4.1: the token that opens a user message)
   bool rings_ = false;  // (ring caches, no recurrent state: a prefix is reused by rewind(), not snapshots)
 
@@ -1573,9 +1587,9 @@ static int server_main(int argc, char** argv) {
             "                        for the model in the Hugging Face cache or the extra model folders, if any\n"
             "                        (incoai Qwen3.8 Flash Next: with --dflash DIR only; no faster on an SSD-bound laptop)\n"
             "  --no-dflash           no DFlash2 drafter (--mtp: the model's MTP block only)\n"
-            "  --dspark FILE         Inkling 2: speculative decoding with its DSpark drafter (unsloth's\n"
-            "                        dspark-Inkling-2-Mini-Q8_0.gguf; 3 drafts per step), for greedy requests\n"
-            "                        (temperature 0); a sampled one decodes without drafts (ARC_DSP_SAMPLED=1: drafts)\n"
+            "  --dspark FILE         Inkling 2 / Spark2.5: speculative decoding with its DSpark drafter\n"
+            "                        (dspark-Inkling-2-Mini-Q8_0.gguf or Spark-X2.6-4B-DSpark-Q8_0.gguf), for greedy\n"
+            "                        requests (temperature 0); sampled ones decode plain (ARC_DSP_SAMPLED=1: drafts)\n"
             "  --draft auto|mtp|dflash  with --mtp and a DFlash2 drafter: both, picked per step (auto, default), the MTP\n"
             "                        block only (= --no-dflash), or DFlash2 only (the MTP block is not loaded: more\n"
             "                        expert cache); the catalog's -nodf / -df variants\n"

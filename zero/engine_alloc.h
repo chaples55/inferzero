@@ -9,7 +9,8 @@
     const int ldq = hp.ds41 ? 2 * hp.n_ff_shexp : nh_a * hp.head_dim * 2 + 2 * nkv_a * hp.head_dim;
     const int big_w = std::max({hp.conv_dim(), 2 * ff_a, ldq});
     x_ = buf(M * hp.hce() * 4);
-    aq_ = buf(M * maxK * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: ARC_H8_FLOAT's float copy, zero/engine_h8.h)
+    const size_t h8f_bytes = h8f_off_ ? M * maxK * 4 : 0;
+    aq_ = buf(M * maxK * (q2mm_ ? 2 : 1) + h8f_bytes);  // (h8f_off_: H8F float copy, zero/engine_h8.h)
     x16_reserve(M, maxK);  // (the f16 XMX GEMM's activations, when it is on: zero/xe2/engine_xe2.h)
     h8_reserve(M, maxK);   // (the H8 GEMM's rotated activations and staged scales, ARC_H8=1: zero/engine_h8.h)
     if (hp.hc) {
@@ -122,7 +123,8 @@
     apart_ = hp.ds41 ? buf(64) : buf((size_t)4 * std::max(ctx / 256 + 1, 512) * nh_a * (hp.head_dim + 2) * 4);
     // rows of a speculative verification pass or a batched pass over the slots
     // (DFlash2's head writes block - 1 draft rows whatever the drafts kept)
-    batch_rows_ = std::min(16, std::max({1 + max_drafts(), opt.slots, 1, dfl_ ? dfl_B_ : 1}));
+    batch_rows_ = std::min(16, std::max({1 + max_drafts(), opt.slots, 1, dfl_ ? dfl_B_ : 1,
+                                         sp_dsp_ ? sp_dsp_B_ : 1}));
     logits_ = buf(std::max<size_t>(64, (size_t)n_logits() * 4 * batch_rows_));  // (a layer split's earlier stage: no head)
     if (logits_) logits_->dry_read_ok = true;  // (runz --spill-dry reads them, not looking: no line, zero/clrt.h)
     if (hp.moe) {
@@ -243,6 +245,7 @@
       }
     if (hp.ds41) alloc_ds41();
     if (hp.inkling) alloc_inkling();
+    if (hp.spark) alloc_spark();
     // (DeepSeek-V4.1: with ARC_DS_LM only, zero/engine_ds41.h; not Inkling; lm_late: once the cache's size is known)
     if (lm_stream_alloc() && !lm_late()) alloc_lm_stream();
     fill(x_, M * hp.hce() * 4);

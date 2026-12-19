@@ -58,11 +58,13 @@ ARC_DS_LM	a model's own path: DeepSeek-V4.1	yes	kind	registry row
 ARC_DS_MIX1	a model's own path: DeepSeek-V4.1	yes	docs	retire
 ARC_DSP_CHECK	tests	no	docs	stays hidden: test / log / profile
 ARC_DSP_CMP	tests	no	docs	stays hidden: test / log / profile
+ARC_DSP_CPU	drafting	no	none	decide: named nowhere
 ARC_DSP_DRAFTS	drafting	no	docs	registry row
 ARC_DSP_DUMP	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DSP_ORACLE	tests	no	docs	stays hidden: test / log / profile
 ARC_DSP_SAMPLED	drafting	no	docs	registry row
 ARC_DSP_TOPK	drafting	no	docs	registry row
+ARC_DSP_VOCAB	drafting	no	none	decide: named nowhere
 ARC_DUMP_BUFS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DUMP_PROMPT	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_DUMP_ROUTES	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
@@ -78,6 +80,7 @@ ARC_FA_KB	attention	yes	docs	catalog + tuner
 ARC_FA_QB	attention	yes	docs	catalog + tuner
 ARC_FA_ROWS	attention	yes	docs	catalog + tuner
 ARC_FA_SPLIT	attention	yes	docs	catalog + tuner
+ARC_FAG_OPT	attention	yes	none	decide: named nowhere
 ARC_FAIL_PASS	tests	no	docs	stays hidden: test / log / profile
 ARC_FAKE_OOM	tests	no	docs	stays hidden: test / log / profile
 ARC_FIT_PARTS	memory and the memory plan	no	docs	stays hidden: test / log / profile
@@ -383,6 +386,7 @@ ARC_SELFTEST_OPTS	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_PRESET	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_START	tests	no	docs	stays hidden: test / log / profile
 ARC_SLOT_BYTES	memory and the memory plan	no	docs	stays hidden: test / log / profile
+ARC_SPARK_EFFORT	a model's own path: Spark2.5	no	none	decide: named nowhere
 ARC_SPEECH_OOM	tests	no	none	stays hidden: test / log / profile
 ARC_SPILL_REBUILD	the kernels' build and cache	no	docs	the default since 2026-12-09 (bit for bit: a kernel built at 128 registers that the driver says spills is built again at 256 and that build used, one log line; a kernel that still spills, or was built at 256, then takes its narrower form where zrt::narrow_form lists one, gemm QTYPE 101 -DTP=8 first; not on Xe-LP for the 256 step, under --spill-scan, or where ARC_GRF decides); =0 off; =2 a test: every kernel taken as spilling and both steps used where they build, the logits equal to =0's
 ARC_SYSMAN_VRAM	memory and the memory plan	no	kind	stays: a Linux discrete-GPU escape hatch when a driver's Sysman free-VRAM number is wrong

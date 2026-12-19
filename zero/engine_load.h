@@ -61,16 +61,20 @@
       if (!tabs_) tabs_ = buf(tabs.size() * 4, tabs.data());  // (once: a second build_kernels, H8 off, reuses it)
       return;
     }
-    if (hp.nanbeige) {  // (Nanbeige: int8 or float attention via layer_qwen3_attn; no DeltaNet kernels)
+    if (hp.nanbeige || hp.spark) {  // (Nanbeige / Spark2.5: no DeltaNet kernels)
       k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
-      auto att = [&](int tpw) {
-        return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hp.n_head / hp.n_head_kv) + " -DHS=" +
-               std::to_string(attn_hs()) + " -DTPW=" + std::to_string(tpw) + sb_opt(hp.head_dim) +
-               " -DHD=" + std::to_string(hp.head_dim);
-      };
-      k_attn_q8_ = attn_q8_kernel(att);
-      attn_q8_defs_ = att(attn_tpw());
-      k_attn_comb_ = kernel("ops", "", "attn_combine");
+      if (hp.nanbeige) {
+        auto att = [&](int tpw) {
+          return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hp.n_head / hp.n_head_kv) + " -DHS=" +
+                 std::to_string(attn_hs()) + " -DTPW=" + std::to_string(tpw) + sb_opt(hp.head_dim) +
+                 " -DHD=" + std::to_string(hp.head_dim);
+        };
+        k_attn_q8_ = attn_q8_kernel(att);
+        attn_q8_defs_ = att(attn_tpw());
+        k_attn_comb_ = kernel("ops", "", "attn_combine");
+      } else {
+        k_sp_gate_quant_ = kernel("ops", h8f_defs_, "spark_gate_quant");
+      }
       auto tabs = build_iq_tables();
       if (!tabs_) tabs_ = buf(tabs.size() * 4, tabs.data());
       return;
@@ -1118,11 +1122,14 @@
     if (hp.gemma && !opt.dflash.empty())
       throw std::runtime_error("--dflash: Gemma 4 does not take a DFlash2 drafter (its own drafter: --mtp with "
                                "--mtp-model, or the drafter next to the model)");
+    if (hp.spark && !opt.dflash.empty())
+      throw std::runtime_error("--dflash: Spark2.5 does not take a DFlash2 drafter");
     if (pp_last()) load_head();
     if (hp.hc && has_ple()) load_ple_table();
     if (hp.gemma) return load_weights_gemma4();
     if (hp.ds41) return load_weights_ds41();
     if (hp.inkling) return load_weights_inkling();
+    if (hp.spark) return load_weights_spark();
     if (hp.nanbeige) {
       load_weights_nanbeige();
     } else {

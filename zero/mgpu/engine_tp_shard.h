@@ -265,10 +265,11 @@
     if (hp.inkling && !ink)
       throw std::runtime_error("multi-GPU (--gpus): Inkling 2 splits with its experts streamed (the default); "
                                "ARC_INK_RESIDENT=1 and ARC_ZERO_NO_STREAM run on one GPU");
-    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds && !ink && !hp.nanbeige) ||
-        (hp.hc && !fn) || hp.gemma || hp.qwen3)
+    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds && !ink &&
+         !hp.nanbeige && !hp.spark) || (hp.hc && !fn) || hp.gemma || hp.qwen3)
       throw std::runtime_error("multi-GPU (--gpus) runs Qwen3.5 / 3.6 / 3.8 models (dense, the 35B-A3B MoE, Flash "
-                               "Next), DeepSeek-V4.1, Inkling 2 (its experts streamed) and Nanbeige4.3 only for now "
+                               "Next), DeepSeek-V4.1, Inkling 2 (its experts streamed), Nanbeige4.3 and Spark2.5 only "
+                               "for now " 
                                "(this is " + hp.arch + ")");
     if (r < 0 || r >= N) throw std::runtime_error("tensor parallel: bad rank");
     tpg_ = {hp.ssm_nk, hp.ssm_nv, hp.n_head, hp.n_head_kv, hp.n_ff, hp.n_ff_shexp, hp.n_vocab};
@@ -278,7 +279,7 @@
                                  "); try " + (N > 2 ? "2" : "1"));
     };
     // (k-heads in pairs: a pair's 2 x 128 v-values are one 256-value block of ssm_out's columns)
-    if (!ds && !ink && !hp.nanbeige)
+    if (!ds && !ink && !hp.nanbeige && !hp.spark)
       need(hp.ssm_nk > 0 && hp.ssm_nk % 2 == 0 && hp.ssm_nk / 2 >= N && hp.ssm_nv % hp.ssm_nk == 0, "DeltaNet heads");
     // (MoE: fewer kv-heads than GPUs keeps the attention whole on every shard, it is a small part of the weights; or
     //  divides it by q-head where that splits evenly, see tp_att_qsplit_)
@@ -483,6 +484,7 @@
     else if (!tp_att_whole_ && (plan ? tpg_.nkv > 0 : il <= hp.n_layer)) {
       out[n++] = B::Attention;
       if (hp.inkling) out[n++] = B::InkAttention;
+      if (hp.spark) out[n++] = B::SparkAttention;
     }
     if (il < hp.n_layer && tp_sh_split_) out[n++] = B::SharedExpert;
     if (il <= hp.n_layer && !hp.moe) out[n++] = B::DenseFfn;
@@ -520,6 +522,11 @@
       }
       case U::KvHeads: return {{g0 * per, g1 * per}};
       case U::QCols: return {{q0 * per, q1 * per}};
+      case U::AttnQkv: {
+        const int64_t nh = tpg_.nh, nkv = tpg_.nkv;
+        return {{q0 * per, q1 * per}, {(nh + g0) * per, (nh + g1) * per},
+                {(nh + nkv + g0) * per, (nh + nkv + g1) * per}};
+      }
       case U::ShFfn: return {{tpf_sh_.first, tpf_sh_.second}};
       case U::Ffn: return {{tpf_.first, tpf_.second}};
     }
@@ -574,6 +581,7 @@
         case U::QHeads:
         case U::KvHeads:
         case U::QCols:
+        case U::AttnQkv:
           // (tp_att_qsplit_ is MoE only, which plan_weights does not reach: q / output follow the kv-heads. Fewer
           //  kv-heads than GPUs: the layout is tpkv_'s, not tp_range's, and tp_range with ARC_TP_WEIGHTS refuses
           //  fewer units than GPUs. KV split: every GPU holds one kv-head, the idle ones too. Q split: one kv-head

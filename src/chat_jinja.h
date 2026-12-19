@@ -48,7 +48,7 @@ class JinjaChat {
           }
         }
       }
-      // (`tojson(ensure_ascii=False)`: minja's tojson takes no such argument and already writes UTF-8 as is)
+      // (`tojson(ensure_ascii=False)` / `tojson(separators=(...))`: minja's tojson takes no such arguments)
       if (c == 't' && s.compare(i, 7, "tojson(") == 0 && (i == 0 || !(isalnum((unsigned char)s[i - 1]) || s[i - 1] == '_'))) {
         size_t k = i + 7;
         auto skip = [&] { while (k < s.size() && (s[k] == ' ' || s[k] == '\t')) ++k; };
@@ -68,6 +68,19 @@ class JinjaChat {
                 continue;
               }
             }
+          }
+        } else if (s.compare(k, 10, "separators") == 0) {
+          int depth = 1;
+          size_t p = i + 7;
+          while (p < s.size() && depth > 0) {
+            if (s[p] == '(') ++depth;
+            else if (s[p] == ')') --depth;
+            ++p;
+          }
+          if (depth == 0) {
+            out += "tojson";
+            i = p;
+            continue;
           }
         }
       }

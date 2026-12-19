@@ -26,6 +26,10 @@ int main() {
   CHECK(r && !r->cols && r->unit == Unit::QHeads);
   r = tp_rules::find(Block::Attention, "attn_output.weight");
   CHECK(r && r->cols && r->unit == Unit::QCols);
+  r = tp_rules::find(Block::SparkAttention, "attn_qkv.weight");
+  CHECK(r && !r->cols && r->unit == Unit::AttnQkv);
+  r = tp_rules::find(Block::SparkAttention, "attn_gate.weight");
+  CHECK(r && !r->cols && r->unit == Unit::QHeads);
   r = tp_rules::find(Block::SharedExpert, "ffn_down_shexp.weight");
   CHECK(r && r->cols && r->unit == Unit::ShFfn);
   r = tp_rules::find(Block::DenseFfn, "ffn_gate.weight");

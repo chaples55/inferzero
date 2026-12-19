@@ -113,6 +113,7 @@
     for (Snap& s : snaps_) s.ring_ok = s.ring_want = false;  // (Gemma: a saved conversation holds no ring copies)
     hsnap_.pos = hpos;
     pos = spos;
+    if (sp_dsp_) sp_dsp_cn_ = 0;
     if (has_ple()) ple_sync();  // (the PLE ids before pos, from the state just loaded: as restore() does)
     written_hi_ = swh;
     swa_lo_ = slo;
@@ -412,7 +413,7 @@
   // (a saved state loads only into the same layout: ring caches (swa_rings), the 4-bit V copy, the two-pass mode's float K / V rows)
   int state_flags() const {
     return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) |
-           ((hp.gemma || (hp.nanbeige && frows_)) && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0);
+           ((hp.gemma || hp.spark || (hp.nanbeige && frows_)) && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0);
   }  // (2: the removed
   //  --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B; 128: ARC_KV_V4R's
   //  rotated 4-bit V, which a state saved without it, or loaded without it, must not be mixed with)
@@ -661,7 +662,7 @@
     //  the first form of this fix (2 hd + 8, a ring of window + 2,048) 4-5 % and a chunk's length short, the
     //  Researcher's review of 71d3fa0. The old rule (exact false) keeps 6 bytes a value and window + 2,048)
     const bool q2_est = hp.gemma || (hp.hc && fn_precise());  // (q2_init's q2_, which runs after this)
-    const bool frows_est = (q2_est && hp.gemma) || hp.qwen3;
+    const bool frows_est = (q2_est && hp.gemma) || hp.qwen3 || hp.spark;
     const bool att8_est = q2_est && hp.gemma && hp.n_ple > 0 && !(getenv("ARC_G4_ATT8") && atoi(getenv("ARC_G4_ATT8")) == 0);
     const int ch_est = opt.chunk > 0 ? (std::max(opt.chunk, opt.min_chunk) + 127) / 128 * 128 : 1024;  // (the tight chunk)
     auto kv_est = [&](double c, bool exact = false) {
@@ -681,8 +682,8 @@
           n += std::ceil(c / 16) * 16 * nkv * (double)kv_pos_bytes();
           continue;
         }
-        const bool i8 = !q2_est || (opt.mtp && (il == g4_kv_layer(hp.n_layer - 2) || il == g4_kv_layer(hp.n_layer - 1))) ||
-                        (att8_est && !sw);
+        const bool i8 = !hp.spark && (!q2_est || (opt.mtp && (il == g4_kv_layer(hp.n_layer - 2) ||
+                        il == g4_kv_layer(hp.n_layer - 1))) || (att8_est && !sw));
         const int c16 = (ci + 15) / 16 * 16;
         const double cap = sw ? swa_ring_cap(c16, ch_est, std::min(ch_est, 4096)) : c16;
         n += cap * nkv * (double)ring_pos_bytes(i8, frows_est, hd);
