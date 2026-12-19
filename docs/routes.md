@@ -109,12 +109,14 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `ops_attn_g.cl` | `rope_table` | Phase 2 (shared by every model) | a prologue / epilogue (RoPE table, the head's softcap) | golden | old default |
 | `ops_attn_g.cl` | `softcap_rows` | Phase 2 (shared by every model) | a prologue / epilogue (RoPE table, the head's softcap) | golden | old default |
 | `ops_dflash.cl` | `dfl_add` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
-| `ops_dflash.cl` | `dfl_attn` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
-| `ops_dflash.cl` | `dfl_attn_comb` | Phase 2 (drafters) | the DFlash2 drafter's split-K attention combiner | golden dflash kind (to add) | old default |
-| `ops_dflash.cl` | `dfl_conv` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
+| `ops_dflash.cl` | `dfl_attn` | Phase 2 (drafters) | the DFlash2 drafter's split-K attention with in-kernel last-split combine | golden dflash kind (to add) | old default |
+| `ops_dflash.cl` | `dfl_conv_add` | Phase 2 (drafters) | the DFlash2 drafter's fused causal conv + residual add | golden dflash kind (to add) | old default |
+| `ops_dflash.cl` | `dfl_conv_add_norm_quant` | Phase 2 (drafters) | the DFlash2 drafter's fused causal conv + residual add + RMSNorm + INT8 quant | golden dflash kind (to add) | old default |
+| `ops_dflash.cl` | `dfl_conv_quant` | Phase 2 (drafters) | the DFlash2 drafter's fused causal conv + INT8 quant | golden dflash kind (to add) | old default |
 | `ops_dflash.cl` | `dfl_kv_store` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
 | `ops_dflash.cl` | `dfl_norm_rope` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
-| `ops_dflash.cl` | `dfl_select` | Phase 2 (drafters) | the DFlash2 drafter's GPU bilinear candidate selector | golden dflash kind (to add) | old default |
+| `ops_dflash.cl` | `dfl_norm_rope_qk` | Phase 2 (drafters) | the DFlash2 drafter's fused Q+K RMSNorm + RoPE | golden dflash kind (to add) | old default |
+| `ops_dflash.cl` | `dfl_select_all` | Phase 2 (drafters) | the DFlash2 drafter's single-launch GPU bilinear candidate selector | golden dflash kind (to add) | old default |
 | `ops_dflash.cl` | `dfl_topk` | Phase 2 (drafters) | the DFlash2 drafter's GPU top-K and online softmax | golden dflash kind (to add) | old default |
 | `ops_dflash.cl` | `spark_dsp_attn` | Phase 2 (drafters) | Spark2.5 DSpark non-causal SWA block attention + output gate | tiny Spark model (make_tiny_spark --dspark), contributor | old default |
 | `ops_dflash.cl` | `spark_dsp_kv_store` | Phase 2 (drafters) | Spark2.5 DSpark injected K/V RoPE + f16 ring store | tiny Spark model (make_tiny_spark --dspark), contributor | old default |
