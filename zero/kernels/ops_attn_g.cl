@@ -266,6 +266,23 @@ inline void fa_split_range(int lo, int hi, int sp, int* b0, int* b1) {  // block
 #ifndef FA_ROWS
 #define FA_ROWS 1
 #endif
+#ifndef FA_SR
+#define FA_SR 1
+#endif
+#if FA_SR > 1 && (!defined(FA_SPLIT) || FA_ROWS > 1)
+#error "FA_SR > 1 requires FA_SPLIT with FA_ROWS == 1"
+#endif
+#if defined(FA_VB) && (!defined(FA_SPLIT) || HD != 256)
+#error "FA_VB in attn_fa_g requires FA_SPLIT with HD == 256"
+#endif
+#if defined(FA_FCOMB) && !defined(FA_SPLIT)
+#error "FA_FCOMB requires FA_SPLIT"
+#endif
+#ifdef FA_VB
+#define FA_PSTR (HD + 4)  // 16-byte aligned for sub-group block reads/writes
+#else
+#define FA_PSTR (HD + 2)
+#endif
 #if FA_ROWS > 1 && defined(K_F16)
 #error "FA_ROWS copies f32 K rows as 32-bit words: not with K_F16"
 #endif
@@ -273,6 +290,235 @@ inline void fa_split_range(int lo, int hi, int sp, int* b0, int* b1) {  // block
 #define FA_KS (HD + 1)  // (a key's row stride in local memory: lane = key reads without bank conflicts)
 #define FA_KW uint
 #endif
+#if defined(FA_SPLIT) && (FA_SR > 1 || defined(FA_VB) || defined(FA_FCOMB))
+// Split-K float attention with register-level multi-row KV sharing (FA_SR rows x GQ heads per sub-group,
+// budgeted so FA_SR * GQ <= 4 => <= 128 GRFs for o[] at HD=256), optional coalesced V block IO (FA_VB),
+// and optional in-kernel last-split combine (FA_FCOMB). Supports both -DK_F16 and f32 K.
+// grid (16, nh / GQ, ceil(M / FA_SR) * sgrid), local (16, 1, 1).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __global const VC_T* vc, int cap, int nh,
+                        int nkv, int pos0, int M_valid, __global float* out, int win, int nc_lo, int nc_hi,
+                        int sgrid, __global float* part
+#ifdef FA_FCOMB
+                        , __global volatile int* fcnt
+#endif
+                        ) {
+  const int lane = get_sub_group_local_id();
+  const int hg = get_global_id(1), grp = get_global_id(2) / sgrid, sp = get_global_id(2) % sgrid;
+  const int m0 = grp * FA_SR;
+  if (m0 >= M_valid) return;
+  const int g = (hg * GQ) / (nh / nkv);
+  int lor[FA_SR], hir[FA_SR];
+  bool rok[FA_SR];
+#pragma unroll
+  for (int rr = 0; rr < FA_SR; ++rr) {
+    const int mm = m0 + rr;
+    rok[rr] = mm < M_valid;
+    const int pr = pos0 + min(mm, M_valid - 1);
+    lor[rr] = win > 0 ? max(0, pr - win + 1) : 0;
+    hir[rr] = (pr >= nc_lo && pr <= nc_hi) ? nc_hi : pr;
+  }
+  int ulo = lor[0], uhi = hir[0];
+#pragma unroll
+  for (int rr = 1; rr < FA_SR; ++rr) {
+    if (rok[rr]) {
+      ulo = min(ulo, lor[rr]);
+      uhi = max(uhi, hir[rr]);
+    }
+  }
+  int bs0, bs1;
+  fa_split_range(ulo, uhi, sp, &bs0, &bs1);
+  if (bs0 >= bs1) return;
+  const int u_nb = uhi / 16 - ulo / 16 + 1;
+  const int u_ns = min(FA_SMAX, (u_nb + FA_BPS - 1) / FA_BPS);
+  const int u_per = (u_nb + u_ns - 1) / u_ns;
+  const int n_act = (u_nb + u_per - 1) / u_per;
+  __global const KC_T* kb = kc + (size_t)g * cap * HD;
+  __global const VC_T* vb = vc + (size_t)g * cap * HD;
+  FVT o[FA_SR][GQ][FDC];
+  float mx[FA_SR][GQ], lp[FA_SR][GQ];
+#pragma unroll
+  for (int rr = 0; rr < FA_SR; ++rr) {
+#pragma unroll
+    for (int r = 0; r < GQ; ++r) {
+      mx[rr][r] = -INFINITY;
+      lp[rr][r] = 0.0f;
+#pragma unroll
+      for (int c = 0; c < FDC; ++c) o[rr][r][c] = 0.0f;
+    }
+  }
+  for (int b = bs0; b < bs1; ++b) {
+    const int t0 = b * 16, p = t0 + lane, t0s = t0 % cap;
+    const bool valid_u = p >= ulo && p <= uhi;
+    float s[FA_SR][GQ];
+#pragma unroll
+    for (int rr = 0; rr < FA_SR; ++rr) {
+#pragma unroll
+      for (int r = 0; r < GQ; ++r) s[rr][r] = 0.0f;
+    }
+    __global const KC_T* krow = kb + (size_t)(t0s + lane) * HD;
+    for (int c = 0; c < HD / 16; ++c) {
+      const float16 kv = valid_u ? KLD16(krow + 16 * c) : (float16)0.0f;
+#pragma unroll
+      for (int rr = 0; rr < FA_SR; ++rr) {
+        const int mr = min(m0 + rr, M_valid - 1);
+        __global const float* qpr = qf + ((size_t)mr * nh + hg * GQ) * HD + 16 * c;
+#pragma unroll
+        for (int r = 0; r < GQ; ++r) {
+          const float qc = as_float(intel_sub_group_block_read((__global const uint*)(qpr + r * HD)));
+          float a = s[rr][r];
+          a = fma(BC16(qc, 0), kv.s0, a);  a = fma(BC16(qc, 1), kv.s1, a);
+          a = fma(BC16(qc, 2), kv.s2, a);  a = fma(BC16(qc, 3), kv.s3, a);
+          a = fma(BC16(qc, 4), kv.s4, a);  a = fma(BC16(qc, 5), kv.s5, a);
+          a = fma(BC16(qc, 6), kv.s6, a);  a = fma(BC16(qc, 7), kv.s7, a);
+          a = fma(BC16(qc, 8), kv.s8, a);  a = fma(BC16(qc, 9), kv.s9, a);
+          a = fma(BC16(qc, 10), kv.sa, a); a = fma(BC16(qc, 11), kv.sb, a);
+          a = fma(BC16(qc, 12), kv.sc, a); a = fma(BC16(qc, 13), kv.sd, a);
+          a = fma(BC16(qc, 14), kv.se, a); a = fma(BC16(qc, 15), kv.sf, a);
+          s[rr][r] = a;
+        }
+      }
+    }
+#pragma unroll
+    for (int rr = 0; rr < FA_SR; ++rr) {
+#pragma unroll
+      for (int r = 0; r < GQ; ++r) {
+        const bool vr = rok[rr] && p >= lor[rr] && p <= hir[rr];
+        const float sv = vr ? s[rr][r] : -INFINITY;
+        const float mn = fmax(mx[rr][r], sub_group_reduce_max(sv));
+        const float corr = mn == -INFINITY ? 1.0f : exp(mx[rr][r] - mn);
+        const float pr = vr ? exp(sv - mn) : 0.0f;
+        lp[rr][r] = lp[rr][r] * corr + pr;
+#pragma unroll
+        for (int c = 0; c < FDC; ++c) o[rr][r][c] *= corr;
+        mx[rr][r] = mn;
+        s[rr][r] = pr;
+      }
+    }
+    for (int j = 0; j < 16; ++j) {
+      const int pj = t0 + j;
+      if (pj < ulo || pj > uhi) continue;
+#ifdef FA_VB
+      __global const ushort* vr = (__global const ushort*)(vb + (size_t)(t0s + j) * HD);
+      const float16 vv = (float16)(convert_float8(as_half8(intel_sub_group_block_read_us8(vr))),
+                                   convert_float8(as_half8(intel_sub_group_block_read_us8(vr + 128))));
+#pragma unroll
+      for (int rr = 0; rr < FA_SR; ++rr) {
+        if (!rok[rr] || pj < lor[rr] || pj > hir[rr]) continue;
+#pragma unroll
+        for (int r = 0; r < GQ; ++r)
+          o[rr][r][0] = fma((float16)sub_group_broadcast(s[rr][r], j), vv, o[rr][r][0]);
+      }
+#else
+      __global const VC_T* vrow = vb + (size_t)(t0s + j) * HD + FVW * lane;
+#pragma unroll
+      for (int c = 0; c < FDC; ++c) {
+        const FVT vv = FVLOAD_H(vrow + 16 * FVW * c);
+#pragma unroll
+        for (int rr = 0; rr < FA_SR; ++rr) {
+          if (!rok[rr] || pj < lor[rr] || pj > hir[rr]) continue;
+#pragma unroll
+          for (int r = 0; r < GQ; ++r)
+            o[rr][r][c] = fma((FVT)sub_group_broadcast(s[rr][r], j), vv, o[rr][r][c]);
+        }
+      }
+#endif
+    }
+  }
+#pragma unroll
+  for (int rr = 0; rr < FA_SR; ++rr) {
+    if (!rok[rr]) continue;
+    const int mm = m0 + rr;
+#pragma unroll
+    for (int r = 0; r < GQ; ++r) {
+      const float L = sub_group_reduce_add(lp[rr][r]);
+      __global float* pp = part + (((size_t)mm * nh + hg * GQ + r) * FA_SMAX + sp) * FA_PSTR;
+#ifdef FA_VB
+      __global uint* ppu = (__global uint*)pp;
+      intel_sub_group_block_write8(ppu, as_uint8(o[rr][r][0].lo));
+      intel_sub_group_block_write8(ppu + 128, as_uint8(o[rr][r][0].hi));
+#else
+#pragma unroll
+      for (int c = 0; c < FDC; ++c) FVSTORE(o[rr][r][c], 0, pp + 16 * FVW * c + FVW * lane);
+#endif
+      if (lane == 0) {
+        pp[HD] = L;
+        pp[HD + 1] = mx[rr][r];
+      }
+    }
+  }
+#ifdef FA_FCOMB
+  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
+  sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
+  __global volatile int* cnt = fcnt + (size_t)grp * (nh / GQ) + hg;
+  int last = 0;
+  if (lane == 0) last = atomic_inc(cnt) == n_act - 1;
+  if (!sub_group_broadcast(last, 0)) return;
+  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
+  __global volatile const float* pv = (__global volatile const float*)part;
+  for (int rr = 0; rr < FA_SR; ++rr) {
+    if (!rok[rr]) continue;
+    const int mm = m0 + rr;
+    for (int r = 0; r < GQ; ++r) {
+      const size_t pbase = ((size_t)mm * nh + hg * GQ + r) * FA_SMAX * FA_PSTR;
+      float gmx = -INFINITY;
+      for (int si = 0; si < n_act; ++si) {
+        const float ls = pv[pbase + (size_t)si * FA_PSTR + HD];
+        if (ls > 0.0f) gmx = fmax(gmx, pv[pbase + (size_t)si * FA_PSTR + HD + 1]);
+      }
+      __global float* orow = out + ((size_t)mm * nh + hg * GQ + r) * HD;
+#ifdef FA_VB
+      float num[16];
+#pragma unroll
+      for (int i = 0; i < 16; ++i) num[i] = 0.0f;
+      float den = 0.0f;
+      for (int si = 0; si < n_act; ++si) {
+        const size_t at = pbase + (size_t)si * FA_PSTR;
+        const float ls = pv[at + HD];
+        if (ls <= 0.0f) continue;
+        const float w = exp(pv[at + HD + 1] - gmx);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) num[i] = fma(pv[at + 16 * i + lane], w, num[i]);
+        den = fma(ls, w, den);
+      }
+      float16 ov = (float16)0.0f;
+      if (den > 0.0f) {
+        const float inv = 1.0f / den;
+        ov = (float16)(num[0] * inv, num[1] * inv, num[2] * inv, num[3] * inv,
+                       num[4] * inv, num[5] * inv, num[6] * inv, num[7] * inv,
+                       num[8] * inv, num[9] * inv, num[10] * inv, num[11] * inv,
+                       num[12] * inv, num[13] * inv, num[14] * inv, num[15] * inv);
+      }
+      __global uint* ou = (__global uint*)orow;
+      intel_sub_group_block_write8(ou, as_uint8(ov.lo));
+      intel_sub_group_block_write8(ou + 128, as_uint8(ov.hi));
+#else
+      for (int c = 0; c < FDC; ++c) {
+        float num[FVW];
+#pragma unroll
+        for (int i = 0; i < FVW; ++i) num[i] = 0.0f;
+        float den = 0.0f;
+        for (int si = 0; si < n_act; ++si) {
+          const size_t at = pbase + (size_t)si * FA_PSTR;
+          const float ls = pv[at + HD];
+          if (ls <= 0.0f) continue;
+          const float w = exp(pv[at + HD + 1] - gmx);
+          const int off = 16 * FVW * c + FVW * lane;
+#pragma unroll
+          for (int i = 0; i < FVW; ++i) num[i] = fma(pv[at + off + i], w, num[i]);
+          den = fma(ls, w, den);
+        }
+        const int off = 16 * FVW * c + FVW * lane;
+#pragma unroll
+        for (int i = 0; i < FVW; ++i) orow[off + i] = den > 0.0f ? num[i] / den : 0.0f;
+      }
+#endif
+    }
+  }
+  if (lane == 0) *cnt = 0;
+#endif
+}
+#else
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __global const VC_T* vc, int cap, int nh,
                         int nkv, int pos0, int M_valid, __global float* out, int win, int nc_lo, int nc_hi
@@ -408,6 +654,7 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
 #endif
   }
 }
+#endif  // FA_SPLIT && (FA_SR > 1 || FA_VB || FA_FCOMB)
 // The FA_SPLIT partials of each (row, head) combined: out = sum_s o_s e^(mx_s - mx) / sum_s L_s e^(mx_s - mx), the
 // splits in order. grid (HD, nh, M).
 __kernel void attn_fa_gc(__global const float* part, int nh, int pos0, int M_valid, __global float* out, int win,
@@ -418,26 +665,28 @@ __kernel void attn_fa_gc(__global const float* part, int nh, int pos0, int M_val
   const int pos = pos0 + m;
   const int lo = win > 0 ? max(0, pos - win + 1) : 0;
   const int hi = (pos >= nc_lo && pos <= nc_hi) ? nc_hi : pos;
-  __global const float* pp = part + ((size_t)m * nh + h) * FA_SMAX * (HD + 2);
+  __global const float* pp = part + ((size_t)m * nh + h) * FA_SMAX * FA_PSTR;
   float mx = -INFINITY;
   for (int sp = 0; sp < FA_SMAX; ++sp) {
     int b0, b1;
     fa_split_range(lo, hi, sp, &b0, &b1);
     if (b0 >= b1) break;
-    mx = fmax(mx, pp[(size_t)sp * (HD + 2) + HD + 1]);
+    mx = fmax(mx, pp[(size_t)sp * FA_PSTR + HD + 1]);
   }
   float num = 0.0f, den = 0.0f;
   for (int sp = 0; sp < FA_SMAX; ++sp) {
     int b0, b1;
     fa_split_range(lo, hi, sp, &b0, &b1);
     if (b0 >= b1) break;
-    __global const float* q = pp + (size_t)sp * (HD + 2);
+    __global const float* q = pp + (size_t)sp * FA_PSTR;
     const float w = exp(q[HD + 1] - mx);
     num = fma(q[d], w, num);
     den = fma(q[HD], w, den);
   }
   out[((size_t)m * nh + h) * HD + d] = num / den;
 }
+#undef FA_PSTR
+#undef FA_SR
 #undef FDC
 #undef FVW
 #undef FVT

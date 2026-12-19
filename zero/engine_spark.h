@@ -158,6 +158,7 @@
     if (!L.wk.N) {
       linear("gemm_qkv", L.wq, Mp, big_, ldq, 0, 0, a_in);
     } else {
+      H8Share hs(this);
       linear("gemm_q", L.wq, Mp, big_, ldq, 0, 0, a_in);
       linear("gemm_k", L.wk, Mp, big_, ldq, nh * hd, 0, a_in);
       linear("gemm_v", L.wv, Mp, big_, ldq, (nh + nkv) * hd, 0, a_in);
@@ -228,6 +229,7 @@
     if (!L.up.N) {
       linear("gemm_gate_up", L.gate, Mp, big_, 2 * F, 0, 0, a_in);
     } else {
+      H8Share hs(this);
       linear("gemm_gate", L.gate, Mp, big_, 2 * F, 0, 0, a_in);
       linear("gemm_up", L.up, Mp, big_, 2 * F, F, 0, a_in);
     }

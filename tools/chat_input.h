@@ -130,9 +130,22 @@ namespace chatinput {
       if (model.ds41) p.text = deepseek::render(messages, rendered_tools, co.enable_thinking, level);
       else p.text = inkling::render(messages, rendered_tools, co.enable_thinking ? level : Json("none"));
     } else if (model.spark) {
-      const std::string se = !co.enable_thinking ? std::string()
-                             : (effort == "low" || effort == "medium") ? "low"
-                                                                       : "high";
+      static const std::string def_se = []() -> std::string {
+        const char* e = getenv("ARC_SPARK_EFFORT");
+        if (!e || !*e) return "high";
+        const std::string s(e);
+        if (s == "none" || s == "minimal" || s == "off") return "none";
+        return (s == "low" || s == "medium") ? "low" : "high";
+      }();
+      const bool think_set = body["enable_thinking"].is_bool() || kw["enable_thinking"].is_bool();
+      std::string se;
+      if (!effort.empty()) {
+        se = !co.enable_thinking ? std::string() : (effort == "low" || effort == "medium") ? "low" : "high";
+      } else if (!think_set && def_se == "none") {
+        co.enable_thinking = false;
+      } else if (co.enable_thinking) {
+        se = def_se == "none" ? "high" : def_se;
+      }
       p.text = model.spark->render(messages, rendered_tools, true, co.enable_thinking, se);
     } else if (model.gemma) p.text = model.gemma->render(rmsgs, rendered_tools, true, co.enable_thinking);
     else if (model.qwen4) p.text = chat::render_qwen4(messages, rendered_tools, co);

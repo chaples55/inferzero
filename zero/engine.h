@@ -2248,6 +2248,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                                std::to_string(c_off) + " not a multiple of 4 floats (16-byte block writes)");
     if (p.route == gemm::Route::H8) {  // (ARC_H8=1, zero/engine_h8.h; h8_takes, the same test as layer_ffn's)
       const GemmRouteScope rs(*this, gemm::Route::H8);
+      if (h8_q2()) q2_fused_ = true;  // (h8_matmul runs both passes internally)
       return h8_matmul(name, w, Mp, C, ldc, c_off, acc, act32);
     }
     mm_tile(name, w, p.tile, Mp, C, ldc, c_off, acc, act32);

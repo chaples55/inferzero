@@ -42,13 +42,18 @@
   // per token and column), not ARC_H8_SB. Off: every kernel and its build options as before
   // (this engine's: EngineOptions::h8_q2 when a model-list variant set it, else ARC_H8_Q2; read once an engine: it is
   //  asked on every GEMM)
-  static bool h8_q2_var() {
-    static const bool on = getenv("ARC_H8_Q2") && atoi(getenv("ARC_H8_Q2")) != 0;
+  static int h8_q2_var() {
+    static const int on = getenv("ARC_H8_Q2") ? (atoi(getenv("ARC_H8_Q2")) != 0 ? 1 : 0) : -1;
     return on;
   }
   mutable int h8q2_ = -1;
   bool h8_q2() const {
-    if (h8q2_ < 0) h8q2_ = (opt.h8_q2 >= 0 ? opt.h8_q2 != 0 : h8_q2_var()) && h8_row() ? 1 : 0;
+    if (h8q2_ < 0) {
+      const bool def_sp = hp.spark && cl_.xmx && cl_.sg8 && !w8_resident;
+      const int env = h8_q2_var();
+      const bool on = opt.h8_q2 >= 0 ? opt.h8_q2 != 0 : (env >= 0 ? env != 0 : def_sp);
+      h8q2_ = on && h8_row() ? 1 : 0;
+    }
     return h8q2_ == 1;
   }
   cl_mem h8_aq2_ = nullptr, h8_asc2_ = nullptr;  // (ARC_H8_Q2: the residual plane, as h8_aq_ / h8_asc_)
@@ -81,25 +86,26 @@
     // (never with the NPU: its shares copy a weight (N.gate = L.gate) over the same buffers, so the in-place conversion
     //  ran twice on the shared rows, and the NPU read its own rows as W8 after they had become H8; kernel audit 2026-11-03)
     // (p140_: the Arc 140T preset; h8_auto_: the default on discrete cards for Qwen dense models; zero/xe2/engine_xe2.h)
-    h8_ = (h8_env() || p140_ || h8_auto_ || h8_dp4a_ || h8p_) && !q2mm_ && !npu_wanted();
+    const bool q2_ok = !q2mm_ || (hp.spark && h8_q2());
+    h8_ = (h8_env() || p140_ || h8_auto_ || h8_dp4a_ || h8p_) && q2_ok && !npu_wanted();
     if (h8_ && h8_float()) {
-      h8f_off_ = (size_t)max_chunk * aq_max_k();
+      h8f_off_ = (size_t)max_chunk * aq_max_k() * (q2mm_ ? 2 : 1);
       h8f_defs_ = " -DH8F=" + std::to_string(h8f_off_);
     }
-    if (h8_env() && q2mm_ && !opt.dry)
+    if (h8_env() && !q2_ok && !opt.dry)
       zlog::eprintf("inferzero: ARC_H8 is not for a two-pass model: its prompt GEMMs stay as they are\n");
-    if (h8_env() && !q2mm_ && npu_wanted() && !opt.dry)
+    if (h8_env() && q2_ok && npu_wanted() && !opt.dry)
       zlog::eprintf("inferzero: ARC_H8 is off with ARC_NPU (both convert the same weights)\n");
     // (H8 is this GPU's default, and the NPU turns it off: a B390's 27B 4K prompt 628 tok/s alone, 194-330 with the
     //  NPU at every share from 0.12 to 0.5; gee456, issue #31, 2026-11-18)
-    if (!h8_env() && (p140_ || h8_auto_) && !q2mm_ && npu_wanted() && !opt.dry && first_for_device("h8_npu"))
+    if (!h8_env() && (p140_ || h8_auto_) && q2_ok && npu_wanted() && !opt.dry && first_for_device("h8_npu"))
       zlog::eprintf("inferzero: the NPU turns off H8, this GPU's prompt path: the GPU alone is likely faster "
                     "(an Arc B390's 27B 4K prompt 628 tok/s alone, at most 330 with the NPU)\n");
     // (once per kind of GPU: a split model's shards each init, one kind; a layer split of unlike cards says it for each.
     //  bench/gemm_sweep.ps1 reads this line)
     if (h8_ && !h8p_ && !opt.dry && first_for_device("h8_on"))  // (h8p_: h8p_init's line)
-      zlog::eprintf("inferzero: H8 on for the prompt GEMMs (Hadamard-rotated int8, one scale per %s)\n",
-                    h8_row() ? "column and token" : "256 values");
+      zlog::eprintf("inferzero: H8 on for the prompt GEMMs (Hadamard-rotated int8, one scale per %s%s)\n",
+                    h8_row() ? "column and token" : "256 values", h8_q2() ? ", two-pass ARC_H8_Q2" : "");
     if (h8_ && h8f_off_ && !opt.dry && first_for_device("h8f"))
       zlog::eprintf("inferzero: H8 rotates the activations from f32\n");
   }
@@ -268,8 +274,8 @@
   // rotation reads big_ itself and swiglu_quant is left out. Bit-identical; ARC_H8_SWI=0 as before.
   // h8_takes: matmul1's prompt path takes the H8 GEMM for w (its first branch past the GEMVs)
   bool h8_takes(const GpuWeight& w, int Mp) const {
-    return cur_T_ > 8 && !q2mm_ && h8_ok(w) && (!p140_ || h8_env() || p140_take(w, Mp)) &&
-           (!h8p_ || h8p_take(w, Mp)) && (w.wq || h8_igpu_rows_ok(Mp));
+    return cur_T_ > 8 && (!q2mm_ || (hp.spark && h8_q2() && !q2_off_)) && h8_ok(w) &&
+           (!p140_ || h8_env() || p140_take(w, Mp)) && (!h8p_ || h8p_take(w, Mp)) && (w.wq || h8_igpu_rows_ok(Mp));
   }
   // (2026-11-19) iGPUs with 16-lane XMX (Lunar Lake's Arc 140V, Panther Lake's B390) take the default H8 from chunks
   // of ARC_H8_MIN rows (default 256), shorter chunks the plain XMX GEMM. a1ex4's 140V (issue #60), the 27B, --bench-pp
@@ -417,7 +423,8 @@
   void h8_e2e_check() {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
     static const bool off = getenv("ARC_H8_E2E") && atoi(getenv("ARC_H8_E2E")) == 0;
-    if (off || !h8_ || opt.dry || opt.no_weights || layers_.empty() || hp.moe || hp.hc || hp.gemma || hp.ds41 || hp.inkling || !hp.n_embd) return;
+    if (off || !h8_ || opt.dry || opt.no_weights || layers_.empty() || hp.moe || hp.hc || hp.gemma || hp.ds41 ||
+        hp.inkling || hp.spark || !hp.n_embd) return;
     Layer& L = layers_[0];
     const GpuWeight* w = L.qkv.N ? &L.qkv : L.wq.N ? &L.wq : nullptr;
     const int Mp = std::min(max_chunk, 256) / 32 * 32, E = hp.n_embd;

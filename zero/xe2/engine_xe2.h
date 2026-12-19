@@ -142,8 +142,9 @@
     //  The start-time checks still turn it off if its kernels differ or do not build)
     // (the models it was measured on: Qwen dense, as h8_auto_; not MoE, Gemma, Flash Next or Qwen3 dense, and not with
     //  ARC_H8_SB=1, whose staged form it does not track. Self audit 2026-11-08)
+    const bool sp_ok = !hp.spark || (h8_q2() && !w8_resident);
     return (cl_.xmx || test) && cl_.sg8 && (!w8_resident || p140_res_) && !hp.moe && !hp.gemma && !hp.hc &&
-           !hp.qwen3 && !hp.spark && h8_row();
+           !hp.qwen3 && sp_ok && h8_row();
   }
   // (the preset would apply but for the resident weights: the reason the log gives, hansong80's A770, issue #35)
   bool p140_off_resident() const {

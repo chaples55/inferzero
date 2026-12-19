@@ -41,21 +41,40 @@
       return;
     }
     if (fa_split && n <= 8) {
-      const int gq = gq_div(hpg, fa_gq ? fa_gq : hd >= 512 ? 2 : 4);
-      const std::string fd = "-cl-intel-256-GRF-per-thread -DFA_G -DFA_SPLIT -DHD=" + std::to_string(hd) + " -DGQ=" +
-                             std::to_string(gq) + kdef;
+      static const int fag_opt_env = getenv("ARC_FAG_OPT") ? atoi(getenv("ARC_FAG_OPT")) : -1;
+      const bool fag_opt = hd == 256 && (fag_opt_env > 0 || (fag_opt_env < 0 && hp.spark));
+      int sr = fag_opt ? (n >= 4 ? 4 : n >= 2 ? 2 : 1) : 1;
+      const int gq_def = hd >= 512 ? 2 : (fag_opt && sr >= 4 ? 1 : fag_opt && sr >= 2 ? 2 : 4);
+      const int gq = gq_div(hpg, fa_gq ? fa_gq : gq_def);
+      while (sr > 1 && sr * gq > 4) sr /= 2;
+      const std::string fd = "-cl-intel-256-GRF-per-thread -DFA_G -DFA_SPLIT -DHD=" + std::to_string(hd) +
+                             " -DGQ=" + std::to_string(gq) +
+                             (fag_opt ? " -DFA_SR=" + std::to_string(sr) + " -DFA_VB -DFA_FCOMB" : std::string()) +
+                             kdef;
       cl_kernel k = kernel("ops", fd, "attn_fa_g");
       // (splits of the launch: those of its widest row, as the kernel computes them)
       const int nlo = L.swa ? nc_lo_ : -1, nhi = L.swa ? nc_hi_ : -1, last = p0 + n - 1;
       int hi = last, lo0 = win > 0 ? std::max(0, p0 - win + 1) : 0;
       if (nhi >= p0 && nlo <= last) hi = std::max(hi, nhi);
       const int nb = hi / 16 - lo0 / 16 + 1, ns = std::min(64, (nb + 7) / 8);
-      if (!fa_part_) fa_part_ = buf((size_t)8 * hp.n_head * 64 * (std::max({hp.head_dim, hp.hd_swa, hp.hd_full}) + 2) * 4);
+      const int pstr = std::max({hp.head_dim, hp.hd_swa, hp.hd_full}) + (fag_opt ? 4 : 2);
+      const size_t pneed = (size_t)8 * hp.n_head * 64 * pstr * 4;
+      if (!fa_part_ || fa_part_->size < pneed) {
+        free_buf(fa_part_);
+        fa_part_ = buf(pneed);
+      }
+      if (fag_opt && !fa_cnt_) {
+        std::vector<int> z((size_t)8 * hp.n_head, 0);
+        fa_cnt_ = buf(z.size() * sizeof(int), z.data());
+      }
+      const int ngrp = (n + sr - 1) / sr;
       int cp = L.cap, nn = nh, nk = nkv, pp = p0, MM = n, w = win, sg = ns, nl = nlo, nh2 = nhi;
       set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM,
                from(o_, (size_t)r0 * nh * hd * 4), w, nl, nh2, sg, fa_part_);
-      size_t gws[3] = {16, (size_t)(nh / gq), (size_t)n * ns}, lws[3] = {16, 1, 1};
+      if (fag_opt) set_args(k, 14, fa_cnt_);
+      size_t gws[3] = {16, (size_t)(nh / gq), (size_t)ngrp * ns}, lws[3] = {16, 1, 1};
       run(L.swa ? "attn_swa" : "attn_global", k, 3, gws, lws);
+      if (fag_opt) return;
       cl_kernel kc2 = kernel("ops", fd, "attn_fa_gc");
       set_args(kc2, 0, fa_part_, nn, pp, MM, from(o_, (size_t)r0 * nh * hd * 4), w, nl, nh2);
       size_t g2[3] = {(size_t)hd, (size_t)nh, (size_t)n};
