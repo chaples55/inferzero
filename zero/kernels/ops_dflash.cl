@@ -39,7 +39,7 @@ __kernel void dfl_kv_store(__global const float* k, __global const float* v, int
 // with aligned 128-bit vector loads (ushort8 / float8 -> half8) and shares them across up to 16 (row, q_head) pairs
 // of the same KV head g. Supports optional split-K (ns > 1 writes unnormalized (o[QD], mx, l) to `part`; ns == 1
 // writes normalized output directly to `out`).
-// grid: (256 * ceil(rows * HPG / 16), NKV, ns), local: (256, 1, 1).
+// grid: (256 * ceil(rows * (NH / NKV) / 16), NKV, ns), local: (256, 1, 1).
 #define DFL_TK 16
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void dfl_attn(__global const float* q, int ldq, __global const float* kb, __global const float* vb, int ldkv,
@@ -53,14 +53,14 @@ __kernel void dfl_attn(__global const float* q, int ldq, __global const float* k
   const int q_blk = get_group_id(0);
   const int g = get_group_id(1);
   const int sp = get_group_id(2);
-  const int HPG = NH / NKV;
+  const int dfl_hpg = NH / NKV;
   const int KVW = NKV * QD;
-  const int n_qh = rows * HPG;
+  const int n_qh = rows * dfl_hpg;
   const int qh_local = (q_blk << 4) + sg;
   const bool active = qh_local < n_qh;
-  const int i = active ? (qh_local / HPG) : 0;
-  const int hh = active ? (qh_local % HPG) : 0;
-  const int h = g * HPG + hh;
+  const int i = active ? (qh_local / dfl_hpg) : 0;
+  const int hh = active ? (qh_local % dfl_hpg) : 0;
+  const int h = g * dfl_hpg + hh;
   const int q_out_idx = i * NH + h;
   const int lo_min = max(0, start - win + 1);
   const int nc_max = start - lo_min;
