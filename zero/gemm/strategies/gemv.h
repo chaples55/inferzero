@@ -101,9 +101,22 @@ std::string gv_mask_def(const GpuWeight& w, bool vk) const {
 // one-token GEMVs (#121): gemv_v has no reads ahead at all, so its gate kept ~200 bytes a sub-group in flight. Not the
 // fused two-pass GEMV (its form spilled even with 256 registers on mtl-h / dg2-g10 at 16). 256 registers where the
 // 128 form spills (plan_gemv)
-static int gv_deep(const GpuWeight& w, bool vk) {  // (the ring's depth for this weight's gemv_v, 0 none)
-  static const int d = getenv("ARC_GV_DEEP") ? atoi(getenv("ARC_GV_DEEP")) : 0;
-  return d >= 2 && vk && w.type == GGML_IQ3_XXS ? std::min(d, 16) : 0;
+// ARC_GEMV_V_DEEP=0 / 1 / D (2..16): software load-ahead ring for Q6_K, IQ4_XS and Q4_0 in gemv_v (default 2 on
+// Kind::XeHPG / Arc A770 at 256 GRFs, 0 elsewhere). Bit-identical.
+int gv_deep(const GpuWeight& w, bool vk) const {  // (the ring's depth for this weight's gemv_v, 0 none)
+  if (!vk) return 0;
+  if (w.type == GGML_IQ3_XXS) {
+    static const int d = getenv("ARC_GV_DEEP") ? atoi(getenv("ARC_GV_DEEP")) : 0;
+    return d >= 2 ? std::min(d, 16) : 0;
+  }
+  if (w.type == GGML_Q6_K || w.type == GGML_IQ4_XS || w.type == GGML_Q4_0) {
+    static const int env = getenv("ARC_GEMV_V_DEEP") ? atoi(getenv("ARC_GEMV_V_DEEP")) : -1;
+    if (env == 0) return 0;
+    if (env == 1) return 2;
+    if (env >= 2) return std::min(env, 16);
+    return gemm_kind() == gemm::Kind::XeHPG ? 2 : 0;
+  }
+  return 0;
 }
 std::string gv_deep_def(const GpuWeight& w, bool vk) const {
   const int d = gv_deep(w, vk);
@@ -504,10 +517,10 @@ void plan_gemv(const GpuWeight& w, gemm::GemvParams& g) const {
 // 27B, 8 rows (bench/gemv_bench): IQ3_XXS gate 23.4 -> 42.9 GB/s with 4 rows per sub-group, IQ3_S down (now gemv_mt_v)
 // 22.6 -> 38.9 with 2; Q6_K one row (it spills with more)
 void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
-  // (Qwen3-ASR's Q8_0 in two-pass mode, 2-4 rows (batched parts): gemv_mt_v, both passes over one read of the weights
-  //  (gemv_mt has no -DQ2F: two launches, every matrix read twice). Tiled IQ3_S, ARC_IQ3S_TILE: gemv_mt with the IQ3T
-  //  decode; gemv_mt_v reads one superblock a lane)
-  m.vk = gemv_v_ok(w) || (w.type == GGML_IQ3_S && !w.iq3t) || (hp.qwen3 && w.type == GGML_Q8_0 && q2_fuse_ && acc <= 1);
+  // (Two-pass Q8_0, 2-8 rows: gemv_mt_v, both passes over one read of the weights (gemv_mt has no -DQ2F: two launches,
+  //  every matrix read twice). Tiled IQ3_S, ARC_IQ3S_TILE: gemv_mt with the IQ3T decode; gemv_mt_v reads one
+  //  superblock a lane)
+  m.vk = gemv_v_ok(w) || (w.type == GGML_IQ3_S && !w.iq3t) || (w.type == GGML_Q8_0 && q2_fuse_ && acc <= 1);
   int gr = m.vk ? gemv_v_rows(w) : w.N <= 4096 ? 1 : w.N <= 8192 ? 2 : 4;
   // Below 6 tokens (MTP verification of prose: 2-3 rows) 4 rows per sub-group for the codebook types and for long rows
   // (K >= 8192, the FFN down projection), Q4_K / IQ4_XS short rows 2: 27B, bench/gemv_bench, 3 tokens: gate IQ3_XXS
@@ -529,8 +542,10 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
     static const int mt_rows = getenv("ARC_GEMV_MT_ROWS") ? std::clamp(atoi(getenv("ARC_GEMV_MT_ROWS")), -1, 8) : -1;
     if (mt_rows >= 1 && !m.vk) gr = mt_rows;
   }
-  // (two-pass mode, 2-4 tokens: gemv_mt_v with the residuals as TB further slots, -DQ2F, both passes in one launch)
+  // (two-pass mode, 2-8 tokens: gemv_mt_v with the residuals as TB further slots, -DQ2F, both passes in one launch;
+  //  for 5-8 tokens use GROWS = 1 and 256 GRFs so acc[1][2*T] (up to 32 GRFs in SIMD16) stays spill-free)
   m.fused = q2_fuse_ && m.vk && acc <= 1;
+  if (m.fused && cur_T_ >= 5) gr = 1;
   m.rows = gemv_mt_rows_by_threads(w, cur_T_, gr, m.fused);
   m.tb = m.fused ? 2 * cur_T_ : cur_T_;
   // (the fused form at rows x slots >= 32 spills with the B-series' 128, ocloc 26.24 bmg-g31: 4 rows and 4 tokens 14-50
@@ -541,8 +556,9 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
   //  twice through the rebuild; ARC_GEMV_MT_GRF=128 keeps 128 for an owner's A B)
   {
     static const char* e = getenv("ARC_GEMV_MT_GRF");
+    const bool allow256 = !(e && std::string(e) == "128");
     const int from = m.vk ? (m.fused ? 0 : gemm_defaults().gemv_mt_v_grf256_from) : gemm_defaults().gemv_mt_grf256_from;
-    if (from > 0 && m.rows * m.tb >= from && !(e && std::string(e) == "128")) m.grf256 = true;
+    if (allow256 && ((from > 0 && m.rows * m.tb >= from) || (m.fused && cur_T_ >= 5))) m.grf256 = true;
   }
   m.head = &w == &lm_head_;  // (its softcap in the epilogue, head_defs)
 }

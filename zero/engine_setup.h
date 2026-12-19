@@ -585,6 +585,11 @@
       if (attnfx_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/attn_fx.cl");
       attnfx_src_ = tile_src() + attnfx_src_;
     }
+    if (which == "attnfx8" && attnfx8_src_.empty()) {  // (the same on 8-lane XMX, engine_xe2.h)
+      attnfx8_src_ = read_file(opt.kernel_dir + "/attn_fx_x8.cl");
+      if (attnfx8_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/attn_fx_x8.cl");
+      attnfx8_src_ = tile_src() + attnfx8_src_;
+    }
     if (which == "attnfxq" && attnfxq_src_.empty()) {  // (the same with QSA's masks, engine_xe2.h attnfxq_kernel)
       attnfxq_src_ = read_file(opt.kernel_dir + "/attn_fxq.cl");
       if (attnfxq_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/attn_fxq.cl");
@@ -616,7 +621,8 @@
                              : which == "gemmw8i" ? gemmw8i_src_
                              : which == "asr" ? asr_src_ : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
                              : which == "gdnx" ? gdnx_src_ : which == "attnx" ? attnx_src_
-                             : which == "attnfx" ? attnfx_src_ : which == "attnfxq" ? attnfxq_src_
+                             : which == "attnfx" ? attnfx_src_ : which == "attnfx8" ? attnfx8_src_
+                             : which == "attnfxq" ? attnfxq_src_
                              : which == "attnfx16" ? attnfx16_src_ : which == "vitx" ? vitx_src_
                              : which == "inkx" ? inkx_src_ : which == "inkx8" ? inkx8_src_
                              : which == "xw" ? xw_src_ : which == "xw8" ? xw8_src_

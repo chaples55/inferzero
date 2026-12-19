@@ -388,7 +388,7 @@ __kernel void gdn_chunk_x8(__global const float* x, int C, __global const float*
       int8 eh, el;
       gx8_a(et[2 * lb], et[2 * lb + 1], &eh, &el);
 #pragma unroll
-      for (int ib = 0; ib < 4; ++ib) {
+      for (int ib = 2 * lb; ib < 4; ++ib) {  // (skip strictly zero upper triangle of lower-triangular T)
         const float16 tr = vload16(0, &T[8 * ib + ln][16 * lb]);
         GX8_MAD3(dt[ib], eh, el, tile_hi16(tr), tile_lo16(tr));
       }
@@ -400,7 +400,7 @@ __kernel void gdn_chunk_x8(__global const float* x, int C, __global const float*
       int8 dh, dl;
       gx8_a(dt[2 * lb] * GX_ES, dt[2 * lb + 1] * GX_ES, &dh, &dl);
 #pragma unroll
-      for (int ib = 0; ib < 4; ++ib) {
+      for (int ib = 2 * lb; ib < 4; ++ib) {  // (skip strictly zero upper triangle of causal P)
         const float16 pr = vload16(0, &P[8 * ib + ln][16 * lb]) * GX_PS;
         GX8_MAD3(o2[ib], dh, dl, tile_hi16(pr), tile_lo16(pr));
       }

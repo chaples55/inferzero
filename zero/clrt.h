@@ -162,11 +162,101 @@ struct cl_buffer_region { size_t origin, size; };
 // server's threads, Whisper / Qwen3-ASR, the expert prefetch); a multi-GPU shard's thread sets its own (engine_tp.h).
 namespace zrt {
 struct Mapping;
+// Open-addressed pointer hash set for live ZMem* handles (hot path: clSetKernelArg, ~10K calls/tok).
+// Never dereferences the queried pointer; rejects nullptr and tombstone sentinel (<= 1) so arbitrary 8-byte scalars
+// passed to clSetKernelArg can never match a slot.
+struct ZMemSet {
+  static constexpr uintptr_t kTomb = 1;
+  std::vector<ZMem*> slots_;
+  size_t live_ = 0, tombs_ = 0;
+  static size_t hash_ptr(const ZMem* p) noexcept {
+    uintptr_t x = reinterpret_cast<uintptr_t>(p);
+    x ^= x >> 33;
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    return static_cast<size_t>(x);
+  }
+  static bool valid(const ZMem* p) noexcept { return reinterpret_cast<uintptr_t>(p) > kTomb; }
+  void rehash(size_t new_cap) {
+    std::vector<ZMem*> ns(new_cap, nullptr);
+    const size_t mask = new_cap - 1;
+    for (ZMem* p : slots_) {
+      if (!valid(p)) continue;
+      size_t i = hash_ptr(p) & mask;
+      while (ns[i]) i = (i + 1) & mask;
+      ns[i] = p;
+    }
+    slots_.swap(ns);
+    tombs_ = 0;
+  }
+  size_t count(const ZMem* p) const noexcept {
+    if (slots_.empty() || !valid(p)) return 0;
+    const size_t mask = slots_.size() - 1;
+    size_t i = hash_ptr(p) & mask;
+    for (;;) {
+      const ZMem* s = slots_[i];
+      if (!s) return 0;
+      if (s == p) return 1;
+      i = (i + 1) & mask;
+    }
+  }
+  void insert(ZMem* p) {
+    if (!valid(p)) return;
+    if (slots_.empty()) rehash(64);
+    else if ((live_ + tombs_ + 1) * 2 >= slots_.size()) rehash(slots_.size() * 2);
+    const size_t mask = slots_.size() - 1;
+    size_t i = hash_ptr(p) & mask, first_tomb = slots_.size();
+    for (;;) {
+      ZMem* s = slots_[i];
+      if (!s) {
+        if (first_tomb < slots_.size()) { slots_[first_tomb] = p; --tombs_; }
+        else slots_[i] = p;
+        ++live_;
+        return;
+      }
+      if (s == p) return;
+      if (s == reinterpret_cast<ZMem*>(kTomb) && first_tomb == slots_.size()) first_tomb = i;
+      i = (i + 1) & mask;
+    }
+  }
+  void erase(const ZMem* p) noexcept {
+    if (slots_.empty() || !valid(p)) return;
+    const size_t mask = slots_.size() - 1;
+    size_t i = hash_ptr(p) & mask;
+    for (;;) {
+      ZMem* s = slots_[i];
+      if (!s) return;
+      if (s == p) {
+        slots_[i] = reinterpret_cast<ZMem*>(kTomb);
+        --live_;
+        ++tombs_;
+        if (tombs_ > live_ && slots_.size() > 64) {
+          size_t cap = slots_.size();
+          if (live_ * 4 < cap) cap /= 2;
+          rehash(cap);
+        }
+        return;
+      }
+      i = (i + 1) & mask;
+    }
+  }
+  bool empty() const noexcept { return live_ == 0; }
+  struct Iter {
+    const std::vector<ZMem*>* v;
+    size_t i;
+    void skip() noexcept { while (i < v->size() && !valid((*v)[i])) ++i; }
+    ZMem* operator*() const noexcept { return (*v)[i]; }
+    Iter& operator++() noexcept { ++i; skip(); return *this; }
+    bool operator!=(const Iter& o) const noexcept { return i != o.i; }
+  };
+  Iter begin() const noexcept { Iter it{&slots_, 0}; it.skip(); return it; }
+  Iter end() const noexcept { return Iter{&slots_, slots_.size()}; }
+};
 struct Dev {
   ze_device_handle_t dev = nullptr;
   ze_command_list_handle_t cl = nullptr;
   int q_ord = 0, q_idx = 0;  // (cl's queue group and queue: ARC_TP_SIM spreads its shards over the GPU's queues)
-  std::unordered_set<ZMem*> mems;
+  ZMemSet mems;
   uint64_t global_mem = 0;
   // device USM allocated by the engine (atomic: the expert prefetch thread and a split model's shards allocate and free
   // on a Dev while another thread counts or prints it, the gemm-plan memory line among them; audit 2026-11-28)

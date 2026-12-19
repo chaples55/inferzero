@@ -165,6 +165,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_GEMV_SMALL_WG",
     "ARC_GEMV_SPLITK",
     "ARC_GEMV_SPLITK_FORCE",
+    "ARC_GEMV_V_DEEP",
     "ARC_GEMV_WAVE",
     "ARC_GEMV_WAVE_MT",
     "ARC_GEMV_WIDE",

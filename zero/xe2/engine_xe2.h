@@ -515,22 +515,19 @@
   // (attn_x8, the same flash attention on 8-lane XMX (ARC_ATTN_X8, _WG, _PSH, _LAZY; zero/kernels/attn_x8.cl), was
   //  removed on 2026-11-23: slower on both 8-lane GPUs, the A770 1.4-1.6x, PascalSoftwares' 140T 395 -> 382 tok/s at
   //  4K (#5). 8-lane GPUs keep attn_q8)
-  std::string attnfx_src_, attnfxq_src_, attnfx16_src_, vitx_src_, inkx_src_, inkx8_src_;
+  std::string attnfx_src_, attnfx8_src_, attnfxq_src_, attnfx16_src_, vitx_src_, inkx_src_, inkx8_src_;
   cl_kernel k_attn_fx_ = nullptr;
   int fx_nt_ = 0, fx_nh_ = 0;
   bool attnfx_wanted() const {
     // (the attention plan's fx since 2026-12-05, zero/gemm/attn_plan.h: ARC_ATTN_FX, ARC_ATTN_PLAN=fx / q8 / q8x, or
-    //  the kind's default (16-lane XMX))
+    //  the kind's default (16-lane XMX, or 8-lane Xe-HPG via attn_fx_x8.cl))
     const gemm::AttnPlan& ap = attn_plan();
-    // (on by default on discrete cards, and on iGPUs with 16-lane XMX since 2026-11-17: a B390's 27B 4K prompt attention
-    //  377 -> 160 ms, issue #1; not on GPUs with 8-lane DPAS)
     // (an iGPU only where XMX passed its start-time checks, speed included (xmx_): one whose check kept DP4a runs the
     //  GPU's own defaults; audit 2026-11-17)
     const bool on = ap.fx < 0 ? ap.fx_kind && (!zrt::integrated() || xmx_) : ap.fx == 1;
     const int hd = hp.qwen3 ? hp.head_dim : 256;
     const bool model = !hp.gemma && !hp.swa_rings && hd % 32 == 0 && hd <= 256 && !attn_q8_defs_.empty();
-    if (cl_.sg8) return false;
-    return on && cl_.xmx && model;
+    return on && (cl_.xmx || (cl_.sg8 && attn_xemu())) && model;
   }
   std::string attnfx_defs() const {
     const int hd = hp.qwen3 ? hp.head_dim : 256, hpg = hp.n_head / hp.n_head_kv;
@@ -558,11 +555,12 @@
     //  ARC_ATTN_FX_DEFS already names it)
     const bool qre = ap.fx_qre && extra.find("FX_QRE") == std::string::npos;
     return std::string(grf128 ? "" : "-cl-intel-256-GRF-per-thread ") + "-DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
-           " -DNT=" + std::to_string(fx_nt_) + " -DNH=" + std::to_string(fx_nh_) + pfd + (qre ? " -DFX_QRE" : "") + extra +
+           " -DNT=" + std::to_string(fx_nt_) + " -DNH=" + std::to_string(fx_nh_) + pfd + (qre ? " -DFX_QRE" : "") +
+           (cl_.sg8 && attn_xemu() ? " -DATTN_XMX_EMU" : "") + extra +
            v4r_opt();  // (ARC_KV_V4R: V's 4-bit blocks, as attn_q8's options say; the start check below reads them too)
   }
-  const char* attnfx_which() const { return "attnfx"; }
-  const char* attnfx_name() const { return "attn_fx"; }
+  const char* attnfx_which() const { return cl_.sg8 ? "attnfx8" : "attnfx"; }
+  const char* attnfx_name() const { return cl_.sg8 ? "attn_fx_x8" : "attn_fx"; }
   void attnfx_init() {
     if (!attnfx_wanted()) return;
     // (32 sub-groups, every thread slot of an Xe-core with 256 registers; two q heads where the GQA ratio is even: a
@@ -581,15 +579,21 @@
       const bool nocheck = getenv("ARC_ATTN_FX") && atoi(getenv("ARC_ATTN_FX")) == 2;
       const double d = nocheck ? 0.0 : attnfx_check();
       it = known.emplace(key, d).first;
-      if (d >= 0)
-        zlog::eprintf("inferzero: prompt attention as flash attention on XMX (%s, %d x 8 tokens x %d heads a work-group; "
-                      "against attn_q8: max difference %.1e of the output range)\n", attnfx_name(), nt, nh, d);
+      if (d >= 0) {
+        const int rt = cl_.sg8 ? ((hp.qwen3 ? hp.head_dim : 256) <= 128 ? 8 : 4) : 8;
+        zlog::eprintf("inferzero: prompt attention as flash attention on XMX (%s, %d x %d tokens x %d heads "
+                      "a work-group; against attn_q8: max difference %.1e of the output range)\n",
+                      attnfx_name(), nt, rt, nh, d);
+      }
     }
     if (it->second >= 0) k_attn_fx_ = kernel(attnfx_which(), attnfx_defs(), attnfx_name());
   }
-  // gws / lws of attn_fx for T tokens and nkv KV heads
-  void attnfx_grid(int T, int nkv, size_t gws[2], size_t lws[2]) const {
-    const int hpg = hp.n_head / hp.n_head_kv, tq = 8 * fx_nt_, lsz = 16 * fx_nt_ * fx_nh_;
+  // gws / lws of attn_fx / attn_fx_x8 for T tokens and nkv KV heads (q_sparse: always 16-lane attn_fxq)
+  void attnfx_grid(int T, int nkv, size_t gws[2], size_t lws[2], bool q_sparse = false) const {
+    const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256;
+    const bool x8 = !q_sparse && cl_.sg8;
+    const int sg = x8 ? 8 : 16, rt = x8 ? (hd <= 128 ? 8 : 4) : 8;
+    const int tq = rt * fx_nt_, lsz = sg * fx_nt_ * fx_nh_;
     gws[0] = (size_t)(T + tq - 1) / tq * lsz, gws[1] = (size_t)nkv * (hpg / fx_nh_);
     lws[0] = (size_t)lsz, lws[1] = 1;
   }
@@ -623,7 +627,9 @@
     return kernel("attnfxq", defs, "attn_fxq");
   }
   std::string attnfxq_defs(int qr) const {
-    return attnfx_defs() + " -DQR=" + std::to_string(qr) + (attn_xemu() ? " -DATTN_XMX_EMU" : "");
+    const std::string base = attnfx_defs();
+    return base + " -DQR=" + std::to_string(qr) +
+           (attn_xemu() && base.find("ATTN_XMX_EMU") == std::string::npos ? " -DATTN_XMX_EMU" : "");
   }
   // attn_fx against the current attn_q8 (attn_x or the DP4a form: bit-identical to each other) on random data: one KV
   // head and its q heads, two cases (40 tokens at 0 over a 48-slot cache; 45 tokens at 27 over 80 slots: a partial span,
@@ -679,7 +685,7 @@
             if (qr) set_args(k, 14, bm, qmw);
           }
           size_t gws[2] = {(size_t)(c.M + tpw - 1) / tpw * lsz, 1}, lws[2] = {(size_t)lsz, 1};
-          if (x == 1) attnfx_grid(c.M, 1, gws, lws);
+          if (x == 1) attnfx_grid(c.M, 1, gws, lws, qr != 0);
           run("attnfx_check", k, 2, gws, lws);
           res[x].resize(out.size());
           CL_CHECK(clEnqueueReadBuffer(cl_.queue, bo, CL_TRUE, 0, res[x].size() * 4, res[x].data(), 0, nullptr, nullptr));

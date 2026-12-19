@@ -383,7 +383,7 @@
     if (T > 8 && kfx) {
       set_args(kfx, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, ctx, nh, pos0, T, o_, qsa_mask_, qmw);
       size_t gws[2], lws[2];
-      attnfx_grid(T, nkv, gws, lws);
+      attnfx_grid(T, nkv, gws, lws, /*q_sparse=*/true);
       launch_bytes(attn_bytes(nkv, hd, pos0 + T, T, nh, 0), attn_ops(nh, hd, pos0, T, hp.qsa_topk), true);
       run("attention", kfx, 2, gws, lws);
       return;
