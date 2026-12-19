@@ -266,22 +266,22 @@ inline void fa_split_range(int lo, int hi, int sp, int* b0, int* b1) {  // block
 #ifndef FA_ROWS
 #define FA_ROWS 1
 #endif
-#ifndef FA_SR
-#define FA_SR 1
+#ifndef FAG_SR
+#define FAG_SR 1
 #endif
-#if FA_SR > 1 && (!defined(FA_SPLIT) || FA_ROWS > 1)
-#error "FA_SR > 1 requires FA_SPLIT with FA_ROWS == 1"
+#if FAG_SR > 1 && (!defined(FA_SPLIT) || FA_ROWS > 1)
+#error "FAG_SR > 1 requires FA_SPLIT with FA_ROWS == 1"
 #endif
-#if defined(FA_VB) && (!defined(FA_SPLIT) || HD != 256)
-#error "FA_VB in attn_fa_g requires FA_SPLIT with HD == 256"
+#if defined(FAG_VB) && (!defined(FA_SPLIT) || HD != 256)
+#error "FAG_VB in attn_fa_g requires FA_SPLIT with HD == 256"
 #endif
-#if defined(FA_FCOMB) && !defined(FA_SPLIT)
-#error "FA_FCOMB requires FA_SPLIT"
+#if defined(FAG_FCOMB) && !defined(FA_SPLIT)
+#error "FAG_FCOMB requires FA_SPLIT"
 #endif
-#ifdef FA_VB
-#define FA_PSTR (HD + 4)  // 16-byte aligned for sub-group block reads/writes
+#ifdef FAG_VB
+#define FAG_PSTR (HD + 4)  // 16-byte aligned for sub-group block reads/writes
 #else
-#define FA_PSTR (HD + 2)
+#define FAG_PSTR (HD + 2)
 #endif
 #if FA_ROWS > 1 && defined(K_F16)
 #error "FA_ROWS copies f32 K rows as 32-bit words: not with K_F16"
@@ -290,28 +290,28 @@ inline void fa_split_range(int lo, int hi, int sp, int* b0, int* b1) {  // block
 #define FA_KS (HD + 1)  // (a key's row stride in local memory: lane = key reads without bank conflicts)
 #define FA_KW uint
 #endif
-#if defined(FA_SPLIT) && (FA_SR > 1 || defined(FA_VB) || defined(FA_FCOMB))
-// Split-K float attention with register-level multi-row KV sharing (FA_SR rows x GQ heads per sub-group,
-// budgeted so FA_SR * GQ <= 4 => <= 128 GRFs for o[] at HD=256), optional coalesced V block IO (FA_VB),
-// and optional in-kernel last-split combine (FA_FCOMB). Supports both -DK_F16 and f32 K.
-// grid (16, nh / GQ, ceil(M / FA_SR) * sgrid), local (16, 1, 1).
+#if defined(FA_SPLIT) && (FAG_SR > 1 || defined(FAG_VB) || defined(FAG_FCOMB))
+// Split-K float attention with register-level multi-row KV sharing (FAG_SR rows x GQ heads per sub-group,
+// budgeted so FAG_SR * GQ <= 4 => <= 128 GRFs for o[] at HD=256), optional coalesced V block IO (FAG_VB),
+// and optional in-kernel last-split combine (FAG_FCOMB). Supports both -DK_F16 and f32 K.
+// grid (16, nh / GQ, ceil(M / FAG_SR) * sgrid), local (16, 1, 1).
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __global const VC_T* vc, int cap, int nh,
                         int nkv, int pos0, int M_valid, __global float* out, int win, int nc_lo, int nc_hi,
                         int sgrid, __global float* part
-#ifdef FA_FCOMB
+#ifdef FAG_FCOMB
                         , __global volatile int* fcnt
 #endif
                         ) {
   const int lane = get_sub_group_local_id();
   const int hg = get_global_id(1), grp = get_global_id(2) / sgrid, sp = get_global_id(2) % sgrid;
-  const int m0 = grp * FA_SR;
+  const int m0 = grp * FAG_SR;
   if (m0 >= M_valid) return;
   const int g = (hg * GQ) / (nh / nkv);
-  int lor[FA_SR], hir[FA_SR];
-  bool rok[FA_SR];
+  int lor[FAG_SR], hir[FAG_SR];
+  bool rok[FAG_SR];
 #pragma unroll
-  for (int rr = 0; rr < FA_SR; ++rr) {
+  for (int rr = 0; rr < FAG_SR; ++rr) {
     const int mm = m0 + rr;
     rok[rr] = mm < M_valid;
     const int pr = pos0 + min(mm, M_valid - 1);
@@ -320,7 +320,7 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
   }
   int ulo = lor[0], uhi = hir[0];
 #pragma unroll
-  for (int rr = 1; rr < FA_SR; ++rr) {
+  for (int rr = 1; rr < FAG_SR; ++rr) {
     if (rok[rr]) {
       ulo = min(ulo, lor[rr]);
       uhi = max(uhi, hir[rr]);
@@ -335,10 +335,10 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
   const int n_act = (u_nb + u_per - 1) / u_per;
   __global const KC_T* kb = kc + (size_t)g * cap * HD;
   __global const VC_T* vb = vc + (size_t)g * cap * HD;
-  FVT o[FA_SR][GQ][FDC];
-  float mx[FA_SR][GQ], lp[FA_SR][GQ];
+  FVT o[FAG_SR][GQ][FDC];
+  float mx[FAG_SR][GQ], lp[FAG_SR][GQ];
 #pragma unroll
-  for (int rr = 0; rr < FA_SR; ++rr) {
+  for (int rr = 0; rr < FAG_SR; ++rr) {
 #pragma unroll
     for (int r = 0; r < GQ; ++r) {
       mx[rr][r] = -INFINITY;
@@ -350,9 +350,9 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
   for (int b = bs0; b < bs1; ++b) {
     const int t0 = b * 16, p = t0 + lane, t0s = t0 % cap;
     const bool valid_u = p >= ulo && p <= uhi;
-    float s[FA_SR][GQ];
+    float s[FAG_SR][GQ];
 #pragma unroll
-    for (int rr = 0; rr < FA_SR; ++rr) {
+    for (int rr = 0; rr < FAG_SR; ++rr) {
 #pragma unroll
       for (int r = 0; r < GQ; ++r) s[rr][r] = 0.0f;
     }
@@ -360,7 +360,7 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
     for (int c = 0; c < HD / 16; ++c) {
       const float16 kv = valid_u ? KLD16(krow + 16 * c) : (float16)0.0f;
 #pragma unroll
-      for (int rr = 0; rr < FA_SR; ++rr) {
+      for (int rr = 0; rr < FAG_SR; ++rr) {
         const int mr = min(m0 + rr, M_valid - 1);
         __global const float* qpr = qf + ((size_t)mr * nh + hg * GQ) * HD + 16 * c;
 #pragma unroll
@@ -380,7 +380,7 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
       }
     }
 #pragma unroll
-    for (int rr = 0; rr < FA_SR; ++rr) {
+    for (int rr = 0; rr < FAG_SR; ++rr) {
 #pragma unroll
       for (int r = 0; r < GQ; ++r) {
         const bool vr = rok[rr] && p >= lor[rr] && p <= hir[rr];
@@ -398,12 +398,12 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
     for (int j = 0; j < 16; ++j) {
       const int pj = t0 + j;
       if (pj < ulo || pj > uhi) continue;
-#ifdef FA_VB
+#ifdef FAG_VB
       __global const ushort* vr = (__global const ushort*)(vb + (size_t)(t0s + j) * HD);
       const float16 vv = (float16)(convert_float8(as_half8(intel_sub_group_block_read_us8(vr))),
                                    convert_float8(as_half8(intel_sub_group_block_read_us8(vr + 128))));
 #pragma unroll
-      for (int rr = 0; rr < FA_SR; ++rr) {
+      for (int rr = 0; rr < FAG_SR; ++rr) {
         if (!rok[rr] || pj < lor[rr] || pj > hir[rr]) continue;
 #pragma unroll
         for (int r = 0; r < GQ; ++r)
@@ -415,7 +415,7 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
       for (int c = 0; c < FDC; ++c) {
         const FVT vv = FVLOAD_H(vrow + 16 * FVW * c);
 #pragma unroll
-        for (int rr = 0; rr < FA_SR; ++rr) {
+        for (int rr = 0; rr < FAG_SR; ++rr) {
           if (!rok[rr] || pj < lor[rr] || pj > hir[rr]) continue;
 #pragma unroll
           for (int r = 0; r < GQ; ++r)
@@ -426,14 +426,14 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
     }
   }
 #pragma unroll
-  for (int rr = 0; rr < FA_SR; ++rr) {
+  for (int rr = 0; rr < FAG_SR; ++rr) {
     if (!rok[rr]) continue;
     const int mm = m0 + rr;
 #pragma unroll
     for (int r = 0; r < GQ; ++r) {
       const float L = sub_group_reduce_add(lp[rr][r]);
-      __global float* pp = part + (((size_t)mm * nh + hg * GQ + r) * FA_SMAX + sp) * FA_PSTR;
-#ifdef FA_VB
+      __global float* pp = part + (((size_t)mm * nh + hg * GQ + r) * FA_SMAX + sp) * FAG_PSTR;
+#ifdef FAG_VB
       __global uint* ppu = (__global uint*)pp;
       intel_sub_group_block_write8(ppu, as_uint8(o[rr][r][0].lo));
       intel_sub_group_block_write8(ppu + 128, as_uint8(o[rr][r][0].hi));
@@ -447,7 +447,7 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
       }
     }
   }
-#ifdef FA_FCOMB
+#ifdef FAG_FCOMB
   atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
   sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
   __global volatile int* cnt = fcnt + (size_t)grp * (nh / GQ) + hg;
@@ -456,24 +456,24 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
   if (!sub_group_broadcast(last, 0)) return;
   atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
   __global volatile const float* pv = (__global volatile const float*)part;
-  for (int rr = 0; rr < FA_SR; ++rr) {
+  for (int rr = 0; rr < FAG_SR; ++rr) {
     if (!rok[rr]) continue;
     const int mm = m0 + rr;
     for (int r = 0; r < GQ; ++r) {
-      const size_t pbase = ((size_t)mm * nh + hg * GQ + r) * FA_SMAX * FA_PSTR;
+      const size_t pbase = ((size_t)mm * nh + hg * GQ + r) * FA_SMAX * FAG_PSTR;
       float gmx = -INFINITY;
       for (int si = 0; si < n_act; ++si) {
-        const float ls = pv[pbase + (size_t)si * FA_PSTR + HD];
-        if (ls > 0.0f) gmx = fmax(gmx, pv[pbase + (size_t)si * FA_PSTR + HD + 1]);
+        const float ls = pv[pbase + (size_t)si * FAG_PSTR + HD];
+        if (ls > 0.0f) gmx = fmax(gmx, pv[pbase + (size_t)si * FAG_PSTR + HD + 1]);
       }
       __global float* orow = out + ((size_t)mm * nh + hg * GQ + r) * HD;
-#ifdef FA_VB
+#ifdef FAG_VB
       float num[16];
 #pragma unroll
       for (int i = 0; i < 16; ++i) num[i] = 0.0f;
       float den = 0.0f;
       for (int si = 0; si < n_act; ++si) {
-        const size_t at = pbase + (size_t)si * FA_PSTR;
+        const size_t at = pbase + (size_t)si * FAG_PSTR;
         const float ls = pv[at + HD];
         if (ls <= 0.0f) continue;
         const float w = exp(pv[at + HD + 1] - gmx);
@@ -499,7 +499,7 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
         for (int i = 0; i < FVW; ++i) num[i] = 0.0f;
         float den = 0.0f;
         for (int si = 0; si < n_act; ++si) {
-          const size_t at = pbase + (size_t)si * FA_PSTR;
+          const size_t at = pbase + (size_t)si * FAG_PSTR;
           const float ls = pv[at + HD];
           if (ls <= 0.0f) continue;
           const float w = exp(pv[at + HD + 1] - gmx);
@@ -654,7 +654,7 @@ __kernel void attn_fa_g(__global const float* qf, __global const KC_T* kc, __glo
 #endif
   }
 }
-#endif  // FA_SPLIT && (FA_SR > 1 || FA_VB || FA_FCOMB)
+#endif  // FA_SPLIT && (FAG_SR > 1 || FAG_VB || FAG_FCOMB)
 // The FA_SPLIT partials of each (row, head) combined: out = sum_s o_s e^(mx_s - mx) / sum_s L_s e^(mx_s - mx), the
 // splits in order. grid (HD, nh, M).
 __kernel void attn_fa_gc(__global const float* part, int nh, int pos0, int M_valid, __global float* out, int win,
@@ -665,28 +665,28 @@ __kernel void attn_fa_gc(__global const float* part, int nh, int pos0, int M_val
   const int pos = pos0 + m;
   const int lo = win > 0 ? max(0, pos - win + 1) : 0;
   const int hi = (pos >= nc_lo && pos <= nc_hi) ? nc_hi : pos;
-  __global const float* pp = part + ((size_t)m * nh + h) * FA_SMAX * FA_PSTR;
+  __global const float* pp = part + ((size_t)m * nh + h) * FA_SMAX * FAG_PSTR;
   float mx = -INFINITY;
   for (int sp = 0; sp < FA_SMAX; ++sp) {
     int b0, b1;
     fa_split_range(lo, hi, sp, &b0, &b1);
     if (b0 >= b1) break;
-    mx = fmax(mx, pp[(size_t)sp * FA_PSTR + HD + 1]);
+    mx = fmax(mx, pp[(size_t)sp * FAG_PSTR + HD + 1]);
   }
   float num = 0.0f, den = 0.0f;
   for (int sp = 0; sp < FA_SMAX; ++sp) {
     int b0, b1;
     fa_split_range(lo, hi, sp, &b0, &b1);
     if (b0 >= b1) break;
-    __global const float* q = pp + (size_t)sp * FA_PSTR;
+    __global const float* q = pp + (size_t)sp * FAG_PSTR;
     const float w = exp(q[HD + 1] - mx);
     num = fma(q[d], w, num);
     den = fma(q[HD], w, den);
   }
   out[((size_t)m * nh + h) * HD + d] = num / den;
 }
-#undef FA_PSTR
-#undef FA_SR
+#undef FAG_PSTR
+#undef FAG_SR
 #undef FDC
 #undef FVW
 #undef FVT

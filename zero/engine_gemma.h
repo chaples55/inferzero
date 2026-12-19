@@ -49,7 +49,7 @@
       while (sr > 1 && sr * gq > 4) sr /= 2;
       const std::string fd = "-cl-intel-256-GRF-per-thread -DFA_G -DFA_SPLIT -DHD=" + std::to_string(hd) +
                              " -DGQ=" + std::to_string(gq) +
-                             (fag_opt ? " -DFA_SR=" + std::to_string(sr) + " -DFA_VB -DFA_FCOMB" : std::string()) +
+                             (fag_opt ? " -DFAG_SR=" + std::to_string(sr) + " -DFAG_VB -DFAG_FCOMB" : std::string()) +
                              kdef;
       cl_kernel k = kernel("ops", fd, "attn_fa_g");
       // (splits of the launch: those of its widest row, as the kernel computes them)
