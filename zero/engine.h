@@ -803,9 +803,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (opt.mtp) zlog::eprintf("inferzero: --draft dflash without a DFlash2 drafter: the MTP block drafts\n");
       opt.mtp_block = true;
     }
-    if (!opt.dspark.empty() && !hp.inkling)  // (the DSpark drafter is Inkling 2's: loaded only there)
-      LOG_WRN("--dspark: this model is not Inkling 2; the drafter is not loaded\n");
-    if (opt.mtp_drafts <= 0) opt.mtp_drafts = !opt.dspark.empty() && hp.inkling ? dsp_drafts_default() : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
+    if (!opt.dspark.empty() && !hp.inkling && !hp.spark)  // (the DSpark drafter: Inkling 2 or Spark2.5)
+      LOG_WRN("--dspark: this model is not Inkling 2 or Spark2.5; the drafter is not loaded\n");
+    if (opt.mtp_drafts <= 0)
+      opt.mtp_drafts = !opt.dspark.empty() && (hp.inkling || hp.spark) ? dsp_drafts_default()
+                     : !opt.dflash.empty()                             ? 7
+                                                                       : xe2_mtp_drafts(mtp_block_drafts());
     auto t0 = std::chrono::steady_clock::now();
     plan_weights();
     stream_ = hp.moe_std && opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM");
@@ -1067,8 +1070,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     kv_drift_check();  // (a tight model: plan_tight's KV estimate against what was allocated, engine_sessions.h)
     h8_e2e_check();  // (one H8 prompt GEMM replayed end to end on random rows, engine_h8.h)
     npu_setup();  // (ARC_NPU=1 only)
-    if (opt.slots > 1 && hp.inkling) {  // (its 48 cache slots and conv states are not among a slot's state buffers)
-      LOG_WRN("Inkling 2: --slots %d is not supported yet; one conversation slot\n", opt.slots);
+    if (opt.slots > 1 && (hp.inkling || sp_dsp_)) {  // (drafter / Inkling state buffers are not duplicated per slot)
+      LOG_WRN("%s: --slots %d is not supported yet; one conversation slot\n",
+              hp.inkling ? "Inkling 2" : "Spark DSpark", opt.slots);
       opt.slots = 1;
     }
     if (opt.slots > 1) add_slots(opt.slots);  // (before the expert cache takes what is left)
@@ -1178,6 +1182,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         fill(L.S, (size_t)hp.ssm_nv * hp.ssm_d_state * hp.ssm_d_state * 4);
       }
     if (qsa_tail_buf_) fill(qsa_tail_buf_, qsa_tail_buf_->size);
+    if (sp_dsp_ && !opt.dry) {
+      for (auto& L : sp_dsp_l_) { fill(L.kc, L.kc->size); fill(L.vc, L.vc->size); }
+      sp_dsp_cn_ = 0;
+    }
     clFinish(cl_.queue);
   }
   // runz --spill-scan's depth pass (a pass from a position the cache never reached): every context buffer of the bound
@@ -1200,6 +1208,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     for (auto& S : inks_) { z(S.kc); z(S.vc); }
     for (auto& S : dsl_) { z(S.cc); z(S.ic); z(S.pend); z(S.ring); }
     for (auto& L : dsp_l_) { z(L.kc); z(L.vc); }
+    for (auto& L : sp_dsp_l_) { z(L.kc); z(L.vc); }
     clFinish(cl_.queue);
   }
 
@@ -1788,6 +1797,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (written_hi_ - 1 - swa_cap_ >= P - hp.n_swa) return false;  // those slots were overwritten since
     if (swa_lo_ > 0 && P - hp.n_swa < swa_lo_) return false;  // a loaded conversation keeps K/V from there
     pos = P;
+    if (sp_dsp_) sp_dsp_cn_ = std::min(sp_dsp_cn_, P);
     return true;
   }
 
@@ -1930,6 +1940,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       pend_toks_.clear();
     }
     pos = s.pos;
+    if (sp_dsp_) sp_dsp_cn_ = s.ring_ok ? 0 : std::min(sp_dsp_cn_, pos);
     // (Flash Next: the token ids before pos from the restored PLE state, as restore_host does; verify() embeds without
     //  forward()'s ple_sync. The read follows the copy above on the same in-order queue)
     if (has_ple()) ple_sync();
@@ -2719,6 +2730,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "engine_ds41.h"  // (DeepSeek-V4.1-Flash)
 #include "engine_inkling.h"  // (Inkling 2, docs/inkling2.md)
 #include "engine_spark.h"  // (Spark-X2.5 / Spark-X2.6)
+#include "engine_dspark_spark.h"  // (Spark2.5 DSpark drafter)
 #include "engine_dspark.h"  // (its DSpark drafter, I2 step 6)
 
 #include "engine_qwen.h"  // (Qwen layers)

@@ -112,6 +112,10 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `ops_dflash.cl` | `dfl_conv` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
 | `ops_dflash.cl` | `dfl_kv_store` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
 | `ops_dflash.cl` | `dfl_norm_rope` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
+| `ops_dflash.cl` | `spark_dsp_attn` | Phase 2 (drafters) | Spark2.5 DSpark non-causal SWA block attention + output gate | tiny Spark model (make_tiny_spark --dspark), contributor | old default |
+| `ops_dflash.cl` | `spark_dsp_kv_store` | Phase 2 (drafters) | Spark2.5 DSpark injected K/V RoPE + f16 ring store | tiny Spark model (make_tiny_spark --dspark), contributor | old default |
+| `ops_dflash.cl` | `spark_dsp_rope` | Phase 2 (drafters) | Spark2.5 DSpark block Q/K NEOX RoPE | tiny Spark model (make_tiny_spark --dspark), contributor | old default |
+| `ops_dflash.cl` | `spark_tap_norm` | Phase 2 (drafters) | Spark2.5 DSpark per-tap RMSNorm capture | tiny Spark model (make_tiny_spark --dspark), contributor | old default |
 | `ops_ds41.cl` | `ds_attn` | Phase 3: DeepSeek-V4.1 | its attention, compressor, indexer and Engram stay its own kernels; the mix as prologue | tiny DeepSeek model (make_tiny_deepseek41), contributor | old default |
 | `ops_ds41.cl` | `ds_attn_comb` | Phase 3: DeepSeek-V4.1 | its attention, compressor, indexer and Engram stay its own kernels; the mix as prologue | tiny DeepSeek model (make_tiny_deepseek41), contributor | old default |
 | `ops_ds41.cl` | `ds_attn_gh` | Phase 3: DeepSeek-V4.1 | its attention, compressor, indexer and Engram stay its own kernels; the mix as prologue | tiny DeepSeek model (make_tiny_deepseek41), contributor | old default |

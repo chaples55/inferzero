@@ -113,6 +113,7 @@
     for (Snap& s : snaps_) s.ring_ok = s.ring_want = false;  // (Gemma: a saved conversation holds no ring copies)
     hsnap_.pos = hpos;
     pos = spos;
+    if (sp_dsp_) sp_dsp_cn_ = 0;
     if (has_ple()) ple_sync();  // (the PLE ids before pos, from the state just loaded: as restore() does)
     written_hi_ = swh;
     swa_lo_ = slo;

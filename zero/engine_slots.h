@@ -367,6 +367,7 @@
       pend_toks_.clear();
     }
     pos = hsnap_.pos;
+    if (sp_dsp_) sp_dsp_cn_ = 0;
     // verify() embeds directly, without forward()'s PLE predecessor refresh.
     // The restored convolution state owns the history for this checkpoint.
     if (has_ple()) ple_sync();

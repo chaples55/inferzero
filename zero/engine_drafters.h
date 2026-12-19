@@ -840,6 +840,7 @@
                         TpMirror::kNone, 0);
     const PartScope part(*this, kDraft);
     copy_used_ = false;
+    if (sp_dsp_) return sp_dsp_draft(tok, max_drafts);  // (Spark2.5 DSpark drafter, zero/engine_dspark_spark.h)
     if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
     if (hist && copy_on()) {
       const int md = std::clamp(max_drafts, 1, std::min(this->max_drafts(), std::max(1, ctx - pos - 1)));
@@ -927,6 +928,7 @@
     TP_MIRROR_ROWS(verify(tok, drafts), TpMirror::kSpecLogits, 1 + (int)drafts.size());
     const PartScope part(*this, kVerify);
     deferred_ = false;  // (engine_compact.h)
+    if (sp_dsp_) return sp_dsp_verify(tok, drafts);
     if (dsp_) return dsp_verify(tok, drafts);
     const int T = 1 + (int)drafts.size();
     if (drafts.empty() || (int)drafts.size() > max_drafts()) throw std::runtime_error("verify: too many drafts");
@@ -970,6 +972,7 @@
   void verify_done(int accepted) {
     TP_MIRROR(verify_done(accepted), TpMirror::kNone, 0);
     const PartScope part(*this, kSettle);
+    if (sp_dsp_) return sp_dsp_verify_done(accepted);
     if (dsp_) return dsp_verify_done(accepted);
     const size_t E4 = mtp_hw() * 4;  // (h rows: Flash Next hc * E)
     const cl_mem dfl_src = vrows_ ? dfl_vrows_ : nullptr;  // (a batched pass: the slot's own copy of its rows)

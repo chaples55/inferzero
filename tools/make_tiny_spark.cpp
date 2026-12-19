@@ -5,7 +5,7 @@
 // Shape: 4 layers (layers 0,1,2 SWA window 8, layer 3 full), E = 256, FF = 512, H = 8, HKV = 2 (GQA = 4, matching
 // Spark-X2.6-4B's 16/4), HD = 256, rot_swa = 256, rot_full = 64, vocab = 512.
 //
-// usage: make_tiny_spark OUT.gguf [--seed N] [--split-qkv]
+// usage: make_tiny_spark OUT.gguf [--seed N] [--split-qkv] [--dspark DRAFT.gguf]
 #include "../src/log.h"
 #include "../zero/gguf_pack.h"
 #include "../src/quants.h"
@@ -126,16 +126,18 @@ std::string gpt2_byte_tok(int b) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    zlog::eprintf("usage: make_tiny_spark OUT.gguf [--seed N] [--split-qkv]\n");
+    zlog::eprintf("usage: make_tiny_spark OUT.gguf [--seed N] [--split-qkv] [--dspark DRAFT.gguf]\n");
     return 1;
   }
   const std::string out_path = argv[1];
+  std::string dspark_out;
   uint64_t seed = 42;
   bool split_qkv = false;
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--seed" && i + 1 < argc) seed = strtoull(argv[++i], nullptr, 10);
     else if (a == "--split-qkv") split_qkv = true;
+    else if (a == "--dspark" && i + 1 < argc) dspark_out = argv[++i];
     else { zlog::eprintf("unknown arg: %s\n", a.c_str()); return 1; }
   }
 
@@ -233,5 +235,51 @@ int main(int argc, char** argv) {
   m.write(out_path);
   printf("wrote %s (spark2_5: %d layers [3 SWA-%d + 1 Full rot=%d], E=%d, FF=%d, H=%d/%d, HD=%d, V=%d%s)\n",
          out_path.c_str(), NL, SWA, ROT_FULL, E, FF, H, HKV, HD, V, split_qkv ? ", split QKV" : ", fused QKV");
+
+  if (!dspark_out.empty()) {
+    constexpr int DL = 2, DR = 32, DB = 7;
+    const std::vector<int64_t> taps = {1, 3};  // 1-based -> target layers 0 and 2
+    const int NT = (int)taps.size();
+    Model d;
+    d.str("general.architecture", "dflash");
+    d.str("general.name", "tiny-spark2_5-dspark");
+    d.u32("dflash.block_count", DL);
+    d.u32("dflash.context_length", 1024);
+    d.u32("dflash.embedding_length", E);
+    d.u32("dflash.feed_forward_length", FF);
+    d.u32("dflash.attention.head_count", H);
+    d.u32("dflash.attention.head_count_kv", HKV);
+    d.u32("dflash.attention.key_length", HD);
+    d.u32("dflash.attention.value_length", HD);
+    d.u32("dflash.attention.sliding_window", SWA);
+    d.f32("dflash.attention.layer_norm_rms_epsilon", 1e-6);
+    d.f32("dflash.rope.freq_base", 5000000.0);
+    d.f32("dflash.rope.freq_base_swa", 10000.0);
+    d.u32("dflash.block_size", DB);
+    d.u32("tokenizer.ggml.mask_token_id", 2);
+    d.arr("dflash.target_layers", 4, taps);
+    d.add_tensor("fc_norm.weight", GGML_F32, {E, (uint64_t)NT}, rand_f32(rng, NT * E, 1.0, 0.1));
+    d.add_tensor("fc.weight", GGML_Q8_0, {(uint64_t)(NT * E), E}, rand_q8(rng, E, NT * E, sc));
+    d.add_tensor("enc.output_norm.weight", GGML_F32, {E}, rand_f32(rng, E, 1.0, 0.1));
+    d.add_tensor("output_norm.weight", GGML_F32, {E}, rand_f32(rng, E, 1.0, 0.1));
+    d.add_tensor("markov_w1.weight", GGML_Q8_0, {DR, V}, rand_q8(rng, V, DR, 0.05));
+    d.add_tensor("markov_w2.weight", GGML_Q8_0, {DR, V}, rand_q8(rng, V, DR, 0.05));
+    for (int il = 0; il < DL; ++il) {
+      const std::string p = "blk." + std::to_string(il) + ".";
+      d.add_tensor(p + "attn_norm.weight", GGML_F32, {E}, rand_f32(rng, E, 1.0, 0.1));
+      d.add_tensor(p + "ffn_norm.weight", GGML_F32, {E}, rand_f32(rng, E, 1.0, 0.1));
+      d.add_tensor(p + "attn_gate.weight", GGML_Q8_0, {E, H}, rand_q8(rng, H, E, 0.05));
+      d.add_tensor(p + "attn_q.weight", GGML_Q8_0, {E, H * HD}, rand_q8(rng, H * HD, E, sc));
+      d.add_tensor(p + "attn_k.weight", GGML_Q8_0, {E, HKV * HD}, rand_q8(rng, HKV * HD, E, sc));
+      d.add_tensor(p + "attn_v.weight", GGML_Q8_0, {E, HKV * HD}, rand_q8(rng, HKV * HD, E, sc));
+      d.add_tensor(p + "attn_output.weight", GGML_Q8_0, {H * HD, E}, rand_q8(rng, E, H * HD, sc));
+      d.add_tensor(p + "ffn_gate.weight", GGML_Q8_0, {E, FF}, rand_q8(rng, FF, E, sc));
+      d.add_tensor(p + "ffn_up.weight", GGML_Q8_0, {E, FF}, rand_q8(rng, FF, E, sc));
+      d.add_tensor(p + "ffn_down.weight", GGML_Q8_0, {FF, E}, rand_q8(rng, E, FF, sc));
+    }
+    d.write(dspark_out);
+    printf("wrote %s (dflash Spark DSpark: %d SWA-%d layers, B=%d, R=%d, taps=[1,3])\n",
+           dspark_out.c_str(), DL, SWA, DB, DR);
+  }
   return 0;
 }
