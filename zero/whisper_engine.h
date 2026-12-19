@@ -519,6 +519,7 @@ class WhisperEngine : public whisper::Backend {
     struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
     cl_.soft_fail = true;
     struct TmpBufs {
+      cl_command_queue q;
       std::vector<cl_mem> v;
       cl_mem add(ClRt& cl, size_t bytes, const void* host = nullptr) {
         cl_mem m = cl.buffer(CL_MEM_READ_WRITE, bytes, host);
@@ -526,10 +527,10 @@ class WhisperEngine : public whisper::Backend {
         return m;
       }
       ~TmpBufs() {
-        if (!v.empty()) clFinish(cl_.queue);
+        if (!v.empty()) clFinish(q);
         for (cl_mem m : v) clReleaseMemObject(m);
       }
-    } tmp;
+    } tmp{cl_.queue, {}};
     worst_rel = 0.0;
     err.clear();
     try {
@@ -623,6 +624,7 @@ class WhisperEngine : public whisper::Backend {
     struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
     cl_.soft_fail = true;
     struct TmpBufs {
+      cl_command_queue q;
       std::vector<cl_mem> v;
       cl_mem add(ClRt& cl, size_t bytes, const void* host = nullptr) {
         cl_mem m = cl.buffer(CL_MEM_READ_WRITE, bytes, host);
@@ -630,10 +632,10 @@ class WhisperEngine : public whisper::Backend {
         return m;
       }
       ~TmpBufs() {
-        if (!v.empty()) clFinish(cl_.queue);
+        if (!v.empty()) clFinish(q);
         for (cl_mem m : v) clReleaseMemObject(m);
       }
-    } tmp;
+    } tmp{cl_.queue, {}};
     worst_rel = 0.0;
     err.clear();
     try {
