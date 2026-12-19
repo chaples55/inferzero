@@ -132,7 +132,7 @@ inline int4 fx8_mad_u8(uint4 a, int8 b, int4 c) {
 #define fx8_mad_u8(a, b, c) intel_sub_group_u8_i8_matrix_mad_k32((a), (b), (c))
 #endif
 
-#define FX8_BCAST(v, r) intel_sub_group_broadcast((v), (uint)(r))
+#define FX8_BCAST(v, r) intel_sub_group_shuffle((v), (uint)(r))
 #define FX8_SLM_B(p) as_int8(intel_sub_group_block_read8((__local const uint*)(p)))
 
 // Cooperative load of one 64-uint DPAS B-tile (either K slice or V dim-group) for a 32-key span.
