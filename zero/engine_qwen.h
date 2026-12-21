@@ -518,7 +518,8 @@
     const int ldq = (nh + 2 * nkv) * hd;
     const int a_in = act32_for(false);
     if (!W.wk.N) {  // (q, k, v stacked: one matmul, see load_attn / load_weights_nanbeige)
-      rmsnorm_quant(x_, 0, W.attn_norm, E, Mp, T, a_in);
+      H8Share sh(this);
+      rmsnorm_h8(x_, 0, W.attn_norm, E, Mp, T, a_in, W.wq);
       linear("gemm_qkv", W.wq, Mp, big_, ldq, 0, false, a_in);
     } else {
       H8Share sh(this);  // (one rotation of the input for the three, engine_h8.h; with ARC_H8_NORM made by the norm)
@@ -530,10 +531,11 @@
       linear("gemm_v", W.wv, Mp, big_, ldq, (nh + nkv) * hd, false, a_in);
     }
     const std::string kdef = kf16_ ? " -DK_F16" : "";  // (f16 K rows, see kf16_)
+    const bool kv_coal = L.i8 && hd == 128 && !hp.swa_rings;
     if (!k_q3_prep_) {
       const std::string nb_opt = hp.nanbeige ? " -DNO_QKNORM -DROPE_NORM" : "";
       k_q3_prep_ = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=" + std::to_string(hd) + sb_opt(hd) +
-                                     " -DRT_TABLE" + nb_opt + kdef, "attn_prep_g");
+                                     " -DRT_TABLE" + nb_opt + (kv_coal ? " -DKV_COAL" : "") + kdef, "attn_prep_g");
     }
     const cl_mem qn_w = W.q_norm ? W.q_norm : W.attn_norm;
     const cl_mem kn_w = W.k_norm ? W.k_norm : W.attn_norm;
@@ -548,8 +550,13 @@
       set_args(k_q3_prep_, 0, from(big_, (size_t)r0 * ldq * 4), ld, nn, nk, hv, qn_w, kn_w, TT, pp, eps, base, qn_w,
                uff, qscale, qi_dst, qsc_dst, L.kq, L.ksc, L.vq, L.vsc, cap, rt);
       set_args(k_q3_prep_, 22, f16, L.i8 ? o_ : from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc);
-      size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)Tq}, lws[2] = {16, 1};
-      run("attn_prep", k_q3_prep_, 2, gws, lws);
+      if (kv_coal && L.i8 && Tq >= 16 && !(p0 & 15)) {
+        size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)(Tq + 15) / 16 * 16}, lws[2] = {16, 16};
+        run("attn_prep", k_q3_prep_, 2, gws, lws);
+      } else {
+        size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)Tq}, lws[2] = {16, 1};
+        run("attn_prep", k_q3_prep_, 2, gws, lws);
+      }
     };
     // float attention of rows r0 .. r0 + n at position p0 (as layer_gemma_attn's fa_g, full causal)
     auto fa = [&](int r0, int n, int p0) {
@@ -634,6 +641,12 @@
       fa(0, T, pos);
     }
     const int a_out = act32_for(true);
+    // H8R reads f32 attention output directly via H8Src (matching layer_ffn for gemm_down), skipping quant_rows.
+    if (W.wo.K == nh * hd && h8_swi_ok(W.wo, Mp)) {
+      H8Src src(this, o_);
+      tp_out("gemm_o", W.wo, Mp, a_out);
+      return;
+    }
     quant_rows(o_, nh * hd, Mp, T, a_out);
     tp_out("gemm_o", W.wo, Mp, a_out);
   }
@@ -1064,8 +1077,9 @@
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)
     // (two passes, or ARC_OUTCH's column: no fused epilogue)
     const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && outch_ < 0 && L.up.N ? 1 : 0;
-    if (!fused) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
     if (!L.up.N) {  // (gate and up stacked, rows [gate | up] as below: one matmul; Qwen3 dense, see load_weights)
+      H8Share sh(this);
+      rmsnorm_h8(x_, 0, L.post_norm, E, Mp, T, a_in, L.gate);
       linear("gemm_gateup", L.gate, Mp, big_, 2 * F, 0, 0, a_in);
     } else if (fused) {
       H8Share sh(this);  // (one rotation of the input for both, engine_h8.h; with ARC_H8_NORM made by the norm)
@@ -1076,7 +1090,9 @@
         linear("gemm_up", L.up, Mp, big_, F, 0, 2, a_in);
       }
     } else if (linear_gu(L.gate, L.up, Mp, big_, 2 * F, a_in, false)) {  // (one token, ARC_GEMV_GU=1: both in one launch, the same rows)
+      rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
     } else {
+      rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
       H8Share sh(this);
       std::optional<zrt::LaunchGroup> lg;  // (#135: gate and up, their columns of big_'s rows, dense_group_ok)
       if (dense_group_ok(T, {&L.gate, &L.up})) dense_group(lg);

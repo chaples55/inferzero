@@ -14,7 +14,7 @@
 //   zero/engine_slots.h         (kv_pos_bytes)
 //   zero/engine_sessions.h      (state_flags)
 //   zero/gemm/strategies/attn.h (fx_hd = head_dim)
-//   zero/xe2/engine_xe2.h       (head_dim for attn_q8/attn_fx, unmeasured H8 presets off)
+//   zero/xe2/engine_xe2.h       (head_dim for attn_q8/attn_fx, discrete Alchemist p140_ on; others off)
 //   zero/mgpu/engine_tp_shard.h (--gpus TP support)
 //   zero/mgpu/engine_pp.h       (--split layer logical layer count)
 
